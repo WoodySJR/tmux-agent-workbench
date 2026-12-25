@@ -619,8 +619,8 @@ class RelayManager:
     with in-memory caching + background pre-warming for instant (<5ms) directory opens.
     """
 
-    CACHE_FRESH_SEC = 25.0
-    BG_REFRESH_SEC = 60.0
+    CACHE_FRESH_SEC = 45.0
+    BG_REFRESH_SEC = 180.0
 
     def __init__(self, cfg: dict):
         rcfg = cfg.get("relay") or {}
@@ -683,18 +683,40 @@ class RelayManager:
             raise ValueError("Path traversal blocked")
         return full
 
+    @staticmethod
+    def _clean_rclone_err(stderr_text: str, fallback: str) -> str:
+        lines = [
+            ln.strip()
+            for ln in (stderr_text or "").splitlines()
+            if ln.strip() and "shared Google Drive client_id" not in ln
+        ]
+        return (lines[-1] if lines else fallback)[:220]
+
     def _fetch_and_store(self, sub: str) -> list[dict]:
         items = []
         if self.backend == "rclone":
             target = self._rclone_target(sub)
             r = subprocess.run(
-                [self.rclone_bin, "lsjson", target, "--max-depth", "1", "--no-mimetype"],
+                [
+                    self.rclone_bin,
+                    "lsjson",
+                    target,
+                    "--max-depth",
+                    "1",
+                    "--no-mimetype",
+                    "--tpslimit",
+                    "4",
+                    "--retries",
+                    "4",
+                    "--retries-sleep",
+                    "6s",
+                ],
                 capture_output=True,
                 text=True,
-                timeout=30,
+                timeout=60,
             )
             if r.returncode != 0:
-                raise RuntimeError(r.stderr.strip() or "rclone lsjson failed")
+                raise RuntimeError(self._clean_rclone_err(r.stderr, "rclone lsjson failed"))
             raw_list = json.loads(r.stdout or "[]")
             for it in raw_list:
                 name = it.get("Name", "")
@@ -918,8 +940,22 @@ class RelayManager:
 
             def _bg_rclone_push():
                 try:
+                    # Cross-minute retry backoff handles transient 1/min shared client_id quota spikes on Google Drive
                     r = subprocess.run(
-                        [self.rclone_bin, "moveto", stage_path, target, "--drive-chunk-size", "64M"],
+                        [
+                            self.rclone_bin,
+                            "moveto",
+                            stage_path,
+                            target,
+                            "--drive-chunk-size",
+                            "64M",
+                            "--tpslimit",
+                            "3",
+                            "--retries",
+                            "6",
+                            "--retries-sleep",
+                            "12s",
+                        ],
                         capture_output=True,
                         text=True,
                         timeout=600,
@@ -927,7 +963,9 @@ class RelayManager:
                     if r.returncode != 0:
                         with self._cache_lock:
                             if rel_full in self._staging:
-                                self._staging[rel_full]["error"] = (r.stderr.strip() or "rclone sync failed")[:160]
+                                self._staging[rel_full]["error"] = self._clean_rclone_err(
+                                    r.stderr, "rclone sync failed"
+                                )
                         return
                     try:
                         self._fetch_and_store(sub_dir)
@@ -966,13 +1004,23 @@ class RelayManager:
         if self.backend == "rclone":
             target = self._rclone_target(rel_full)
             r = subprocess.run(
-                [self.rclone_bin, "mkdir", target],
+                [
+                    self.rclone_bin,
+                    "mkdir",
+                    target,
+                    "--tpslimit",
+                    "3",
+                    "--retries",
+                    "5",
+                    "--retries-sleep",
+                    "8s",
+                ],
                 capture_output=True,
                 text=True,
-                timeout=25,
+                timeout=65,
             )
             if r.returncode != 0:
-                raise RuntimeError(r.stderr.strip() or "rclone mkdir failed")
+                raise RuntimeError(self._clean_rclone_err(r.stderr, "rclone mkdir failed"))
         else:
             full = self._local_target(rel_full)
             os.makedirs(full, exist_ok=True)
