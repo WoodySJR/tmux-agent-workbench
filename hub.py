@@ -874,6 +874,27 @@ class RelayManager:
         self.invalidate(rel_dir)
         return {"ok": True, "path": rel_full, "size": length}
 
+    def make_dir(self, rel_parent: str, folder_name: str) -> dict:
+        clean_name = folder_name.replace("\\", "/").strip().strip("/")
+        if not clean_name or "/" in clean_name or clean_name in (".", ".."):
+            raise ValueError("Folder name cannot contain slashes or special path segments")
+        rel_full = f"{sanitize_rel_path(rel_parent)}/{clean_name}".strip("/")
+        if self.backend == "rclone":
+            target = self._rclone_target(rel_full)
+            r = subprocess.run(
+                [self.rclone_bin, "mkdir", target],
+                capture_output=True,
+                text=True,
+                timeout=25,
+            )
+            if r.returncode != 0:
+                raise RuntimeError(r.stderr.strip() or "rclone mkdir failed")
+        else:
+            full = self._local_target(rel_full)
+            os.makedirs(full, exist_ok=True)
+        self.invalidate(rel_parent)
+        return {"ok": True, "path": rel_full}
+
 
 WEB_HTML = r"""<!doctype html>
 <html lang="en">
@@ -1327,6 +1348,7 @@ WEB_HTML = r"""<!doctype html>
           <div class="bd-head">
             <strong style="font-size:13px" id="relayTitle">📁 File Relay</strong>
             <div style="display:flex;gap:4px">
+              <button type="button" class="btn btn-sm" onclick="createRelayFolder()" title="Create a new folder in current directory">+ Folder</button>
               <label class="btn btn-primary btn-sm" style="cursor:pointer">
                 ⬆ Upload
                 <input type="file" id="relayUploadInput" multiple style="display:none" onchange="uploadRelayFiles(this)">
@@ -2768,6 +2790,21 @@ async function uploadRelayFiles(inputEl) {
   loadRelay(STATE.relayPath, true);
 }
 
+async function createRelayFolder() {
+  const name = (prompt('New folder name:') || '').trim();
+  if (!name) return;
+  const res = await api('/api/relay/mkdir', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ dir: STATE.relayPath, name })
+  });
+  if (!res.ok) {
+    alert(res.error || 'Failed to create folder');
+    return;
+  }
+  loadRelay(STATE.relayPath, true);
+}
+
 function renderSidebar() {
   const q = (document.getElementById('sessFilter').value || '').trim().toLowerCase();
   const sbBox = document.getElementById('sidebarNodes');
@@ -3335,6 +3372,7 @@ MOBILE_HTML = r"""<!doctype html>
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
             <strong id="mRelayTitle">📁 File Relay</strong>
             <div style="display:flex;gap:6px">
+              <button type="button" class="btn btn-sm" onclick="createMobileFolder()">+Folder</button>
               <label class="btn btn-primary btn-sm">
                 ⬆ Upload
                 <input type="file" multiple style="display:none" onchange="uploadFiles(this)">
@@ -3946,6 +3984,17 @@ async function uploadFiles(inp) {
   loadRelay(STATE.relayPath, true);
 }
 
+async function createMobileFolder() {
+  const name = (prompt('New folder name:') || '').trim();
+  if (!name) return;
+  const res = await api('/api/relay/mkdir', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ dir: STATE.relayPath, name })
+  });
+  if (!res.ok) { alert(res.error || 'Failed to create folder'); return; }
+  loadRelay(STATE.relayPath, true);
+}
+
 /* --- Boot & Polling --- */
 async function refreshMeta() {
   try {
@@ -4204,6 +4253,13 @@ def make_handler(store: BoardStore, relay: RelayManager, expected_token: str, tr
                     return self._send_json(200, res, set_cookie)
 
                 body = self._read_json()
+                if path == "/api/relay/mkdir":
+                    res = relay.make_dir(
+                        str(body.get("dir", "")),
+                        str(body.get("name", "")),
+                    )
+                    return self._send_json(200, res, set_cookie)
+
                 if path == "/api/heartbeat":
                     store.update_heartbeat(
                         body["node"],
