@@ -15,6 +15,7 @@ Zero third-party dependencies. Uses ProxyHandler({}) so it never alters or route
 any HTTP_PROXY / HTTPS_PROXY environment variables.
 """
 from __future__ import annotations
+import glob
 import hmac
 import ipaddress
 import json
@@ -48,6 +49,8 @@ AGENT_PROCESS_NAMES = {"agy", "claude", "codex", "gemini"}
 AGENT_CMDLINE_RE = re.compile(r"(?:^|/)(agy|claude|codex|gemini)(?:\s|$)")
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,40}$")
+B64_DATA_RE = re.compile(r'"data"\s*:\s*"[A-Za-z0-9+/=]{256,}"')
+CMD_TAG_RE = re.compile(r"</?(?:command-name|command-message|command-args|local-command-stdout)>")
 
 BUSY_PATTERNS = re.compile(
     r"(esc to interrupt|esc to cancel|ctrl\+c to interrupt)",
@@ -308,15 +311,15 @@ def list_all_local_panes() -> list[dict]:
         "list-panes",
         "-a",
         "-F",
-        "#{session_name}\t#{session_name}:#{window_index}.#{pane_index}\t#{pane_current_command}\t#{pane_pid}\t#{pane_title}\t#{window_active}\t#{pane_active}\t#{pane_current_path}\t#{window_name}",
+        "#{session_name}\t#{session_name}:#{window_index}.#{pane_index}\t#{pane_current_command}\t#{pane_pid}\t#{pane_title}\t#{window_active}\t#{pane_active}\t#{pane_current_path}\t#{window_name}\t#{alternate_on}\t#{pane_height}\t#{pane_width}",
     )
     if r.returncode != 0 or not r.stdout.strip():
         return []
     proc_info, children = snapshot_process_tree()
     out = []
     for ln in r.stdout.splitlines():
-        parts = (ln.split("\t") + [""] * 9)[:9]
-        sess, target, p_cmd, p_pid, title, win_act, pane_act, cwd, win_name = parts
+        parts = (ln.split("\t") + [""] * 12)[:12]
+        sess, target, p_cmd, p_pid, title, win_act, pane_act, cwd, win_name, alt_on, p_h, p_w = parts
         if not sess:
             continue
         eff_cmd, is_agent = detect_agent_cmd_from_tree(p_cmd, p_pid, proc_info, children)
@@ -324,6 +327,7 @@ def list_all_local_panes() -> list[dict]:
             {
                 "session": sess,
                 "pane_target": target,
+                "pane_pid": p_pid,
                 "cmd": eff_cmd,
                 "raw_cmd": p_cmd,
                 "is_agent": is_agent,
@@ -331,6 +335,9 @@ def list_all_local_panes() -> list[dict]:
                 "cwd": cwd,
                 "window_name": win_name,
                 "active": (win_act == "1" and pane_act == "1"),
+                "alt_on": alt_on == "1",
+                "pane_height": int(p_h) if p_h.isdigit() else 0,
+                "pane_width": int(p_w) if p_w.isdigit() else 0,
             }
         )
     return out
@@ -382,6 +389,170 @@ def scan_local_sessions(rpc_url: str = "") -> dict[str, dict]:
             ],
         }
     return sessions
+
+
+def extract_pane_transcript(meta: dict, limit: int = 300) -> dict:
+    """Extract full structured conversation history for Claude Code JSONL (bypasses alt-screen 29-row limit)
+    or fallback to deep 4000-line tmux scrollback capture for other agents.
+    """
+    sess = meta["session"]
+    pane_pid = meta.get("pane_pid", "")
+    cwd = meta.get("cwd", "")
+    cmd = meta.get("cmd", "")
+
+    if cmd == "claude":
+        jsonl_path = _find_claude_jsonl(sess, pane_pid, cwd)
+        if jsonl_path and os.path.isfile(jsonl_path):
+            turns = _parse_claude_jsonl(jsonl_path, limit=limit)
+            return {
+                "ok": True,
+                "source": "claude_jsonl",
+                "total_turns": len(turns),
+                "turns": turns,
+            }
+
+    # Universal fallback: deep 4000-line tmux scrollback capture
+    deep_text = capture_pane(meta["pane_target"], lines=4000, ansi=False)
+    return {
+        "ok": True,
+        "source": "tmux_scrollback",
+        "total_turns": 1,
+        "turns": [{"role": "terminal", "ts": "", "text": deep_text or "(当前窗口无历史输出)"}],
+    }
+
+
+def _find_claude_jsonl(session_name: str, pane_pid: str, cwd: str) -> str:
+    claude_dir = os.path.expanduser("~/.claude")
+    sess_dir = os.path.join(claude_dir, "sessions")
+    proj_dir = os.path.join(claude_dir, "projects")
+    if not os.path.isdir(proj_dir):
+        return ""
+
+    # Collect descendant PIDs of pane_pid to match ~/.claude/sessions/<pid>.json accurately
+    subtree_pids: set[str] = set()
+    if pane_pid.isdigit():
+        _, children = snapshot_process_tree()
+        q = [pane_pid]
+        while q:
+            cur = q.pop(0)
+            if cur in subtree_pids:
+                continue
+            subtree_pids.add(cur)
+            q.extend(children.get(cur, []))
+
+    session_id = ""
+    if os.path.isdir(sess_dir):
+        best_updated = -1
+        for fn in os.listdir(sess_dir):
+            if not fn.endswith(".json"):
+                continue
+            fp = os.path.join(sess_dir, fn)
+            try:
+                with open(fp, "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+                pid_str = str(meta.get("pid", ""))
+                tmux_tag = str(meta.get("tmux", ""))
+                if (pid_str and pid_str in subtree_pids) or tmux_tag.startswith(f"{session_name}:"):
+                    upd = int(meta.get("updatedAt", 0))
+                    if upd >= best_updated and meta.get("sessionId"):
+                        best_updated = upd
+                        session_id = str(meta["sessionId"])
+            except Exception:
+                continue
+
+    if session_id:
+        matches = glob.glob(os.path.join(proj_dir, "*", f"{session_id}.jsonl"))
+        if matches:
+            return matches[0]
+
+    # Fallback: newest .jsonl in encoded cwd folder (e.g. /home/ubuntu -> -home-ubuntu)
+    if cwd:
+        enc = "-" + cwd.strip("/").replace("/", "-").replace("_", "-")
+        cand_dir = os.path.join(proj_dir, enc)
+        if not os.path.isdir(cand_dir):
+            cand_dir = os.path.join(proj_dir, "-" + cwd.strip("/").replace("/", "-"))
+        if os.path.isdir(cand_dir):
+            files = glob.glob(os.path.join(cand_dir, "*.jsonl"))
+            if files:
+                return max(files, key=os.path.getmtime)
+    return ""
+
+
+def _clean_user_text(raw: str) -> str:
+    if "<command-name>" in raw or "<local-command-stdout>" in raw:
+        cleaned = CMD_TAG_RE.sub(" ", raw)
+        return " ".join(cleaned.split())
+    return raw.strip()
+
+
+def _parse_claude_jsonl(path: str, limit: int = 300) -> list[dict]:
+    turns: list[dict] = []
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        for ln in f:
+            if '"type":"user"' not in ln and '"type":"assistant"' not in ln and '"type": "user"' not in ln and '"type": "assistant"' not in ln:
+                continue
+            if len(ln) > 40000:
+                ln = B64_DATA_RE.sub('"data":"[binary/image omitted]"', ln)
+            try:
+                d = json.loads(ln)
+            except Exception:
+                continue
+            if d.get("isSidechain") or d.get("isMeta"):
+                continue
+            t = d.get("type")
+            msg = d.get("message") or {}
+            content = msg.get("content")
+            ts = str(d.get("timestamp", ""))
+
+            if t == "user":
+                if isinstance(content, str) and content.strip():
+                    txt = _clean_user_text(content)
+                    if txt:
+                        turns.append({"role": "user", "ts": ts, "text": txt})
+                elif isinstance(content, list):
+                    texts = [
+                        _clean_user_text(c.get("text", ""))
+                        for c in content
+                        if isinstance(c, dict) and c.get("type") == "text" and c.get("text", "").strip()
+                    ]
+                    texts = [x for x in texts if x]
+                    if texts:
+                        turns.append({"role": "user", "ts": ts, "text": "\n".join(texts)})
+
+            elif t == "assistant" and isinstance(content, list):
+                parts = []
+                tools = []
+                for c in content:
+                    if not isinstance(c, dict):
+                        continue
+                    ct = c.get("type")
+                    if ct == "text" and c.get("text", "").strip():
+                        parts.append(c["text"].strip())
+                    elif ct == "tool_use":
+                        inp = c.get("input") or {}
+                        hint = (
+                            inp.get("command")
+                            or inp.get("file_path")
+                            or inp.get("pattern")
+                            or inp.get("description")
+                            or ""
+                        )
+                        tname = c.get("name", "tool")
+                        one_line_hint = " ".join(str(hint).split())[:110]
+                        tools.append(f"🔧 {tname}" + (f": {one_line_hint}" if one_line_hint else ""))
+                if parts or tools:
+                    txt = "\n\n".join(parts)
+                    if tools:
+                        txt = "\n".join(tools) + ("\n\n" + txt if txt else "")
+                    req_id = d.get("requestId")
+                    if turns and turns[-1]["role"] == "assistant" and req_id and turns[-1].get("req") == req_id:
+                        turns[-1]["text"] += "\n\n" + txt
+                    else:
+                        turns.append({"role": "assistant", "ts": ts, "text": txt, "req": req_id})
+
+    for item in turns:
+        item.pop("req", None)
+    return turns[-max(20, min(limit, 1000)) :]
 
 
 def send_text_to_pane(
@@ -736,6 +907,9 @@ class NodeDaemon:
                     "state": state,
                     "cwd": meta["cwd"],
                     "title": meta["title"],
+                    "alt_on": meta.get("alt_on", False),
+                    "pane_height": meta.get("pane_height", 0),
+                    "pane_width": meta.get("pane_width", 0),
                     "panes": all_in_sess,
                     "content": text,
                     "ts": time.time(),
@@ -754,6 +928,14 @@ class NodeDaemon:
                     all_p = list_all_local_panes()
                     res = self._capture_single_pane(req_target, lines, ansi, all_p)
                     return self._json(200 if res.get("ok") else 404, res)
+
+                if parsed.path == "/rpc/transcript":
+                    req_target = qs.get("target", [""])[0]
+                    limit = int(qs.get("limit", ["300"])[0])
+                    _, meta = self._resolve_pane(req_target)
+                    if not meta:
+                        return self._json(404, {"ok": False, "error": f"窗格 {req_target} 不存在"})
+                    return self._json(200, extract_pane_transcript(meta, limit=limit))
 
                 return self._json(404, {"ok": False, "error": "not found"})
 
@@ -808,6 +990,26 @@ class NodeDaemon:
                     if r.returncode != 0:
                         return self._json(500, {"ok": False, "error": r.stderr.strip()})
                     return self._json(200, {"ok": True, "pane_target": pane_target})
+
+                if parsed.path == "/rpc/resize":
+                    req_target = str(body.get("target", ""))
+                    mode = str(body.get("mode", "manual"))
+                    rows = int(body.get("rows", 120))
+                    cols = int(body.get("cols", 125))
+                    pane_target, meta = self._resolve_pane(req_target)
+                    if not meta:
+                        return self._json(404, {"ok": False, "error": f"窗格 {req_target} 不存在"})
+                    win_target = pane_target.rsplit(".", 1)[0]
+                    if mode == "auto":
+                        run_tmux("set-window-option", "-t", win_target, "window-size", "latest")
+                    else:
+                        rows = max(24, min(rows, 300))
+                        cols = max(80, min(cols, 260))
+                        run_tmux("set-window-option", "-t", win_target, "window-size", "manual")
+                        r = run_tmux("resize-window", "-t", win_target, "-x", str(cols), "-y", str(rows))
+                        if r.returncode != 0:
+                            return self._json(500, {"ok": False, "error": r.stderr.strip()})
+                    return self._json(200, {"ok": True, "pane_target": pane_target, "rows": rows, "mode": mode})
 
                 if parsed.path == "/rpc/new_session":
                     sess = str(body.get("session", "")).strip()

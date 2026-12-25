@@ -1076,6 +1076,33 @@ WEB_HTML = r"""<!doctype html>
   }
   .term-screen:focus + .kbd-badge { display: inline-block; }
 
+  /* Full Conversation Transcript View inside Window */
+  .transcript-panel {
+    flex: 1; display: none; flex-direction: column; min-height: 0; background: #070b12;
+  }
+  .transcript-panel.open { display: flex; }
+  .tr-toolbar {
+    padding: 6px 10px; background: #0f1726; border-bottom: 1px solid var(--bd);
+    display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; font-size: 11.5px;
+  }
+  .tr-list { flex: 1; overflow-y: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 9px; }
+  .tr-turn {
+    border: 1px solid #1e2b42; border-radius: 8px; padding: 8px 11px; background: #0d1422;
+  }
+  .tr-turn.role-user {
+    border-color: color-mix(in srgb, var(--win-color) 50%, #1e2b42);
+    background: color-mix(in srgb, var(--win-color) 11%, #0d1422);
+  }
+  .tr-meta {
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    font-size: 11px; color: var(--muted); margin-bottom: 5px;
+  }
+  .tr-text {
+    white-space: pre-wrap; word-break: break-word;
+    font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, "PingFang SC", monospace;
+    color: #e2e8f0; user-select: text;
+  }
+
   .scroll-jump {
     position: absolute; right: 14px; bottom: 98px; z-index: 8;
     background: rgba(37, 99, 235, 0.92); color: #fff; border: 1px solid #60a5fa;
@@ -1424,6 +1451,8 @@ const STATE = {
   relayPath: '',
   relayItems: [],
   relayLoading: false,
+  transcripts: {},
+  transcriptOpen: {},
   lastContent: {},
   pinnedBottom: {},
   termTimer: null,
@@ -1719,11 +1748,19 @@ function ensureWindowDOM(aid) {
       </div>
       <div class="color-popover" id="cpop-${k}" onpointerdown="event.stopPropagation()">${swatchesHtml}</div>
       <div class="win-ctrls" onpointerdown="event.stopPropagation()">
+        <button type="button" class="kbtn" id="trbtn-${k}" onclick="toggleTranscript('${escHtml(aid)}')" title="查看从第 1 条至今的完整历史对话记录（不受 Claude 全屏 alt-screen 行数限制）">📜完整记录</button>
         <select class="kbtn" id="panesel-${k}" style="display:none;padding:1px 4px" onchange="changeWinPane('${escHtml(aid)}', this.value)"></select>
-        <select class="kbtn" style="padding:1px 4px" onchange="changeWinLines('${escHtml(aid)}', this.value)" title="回滚历史行数">
+        <select class="kbtn" style="padding:1px 4px" onchange="resizeWinPty('${escHtml(aid)}', this.value)" title="调整远端 tmux 虚拟终端画布高度（解决 Claude 全屏模式被小终端锁死在 29 行的问题）">
+          <option value="">画布高▾</option>
+          <option value="120">高 120行</option>
+          <option value="180">高 180行</option>
+          <option value="60">高 60行</option>
+          <option value="auto">自适应终端</option>
+        </select>
+        <select class="kbtn" style="padding:1px 4px" onchange="changeWinLines('${escHtml(aid)}', this.value)" title="tmux 缓冲区回滚行数">
           <option value="300" ${lines==300?'selected':''}>300行</option>
-          <option value="700" ${lines==700?'selected':''}>700行</option>
-          <option value="1500" ${lines==1500?'selected':''}>1500行</option>
+          <option value="800" ${lines==800?'selected':''}>800行</option>
+          <option value="2000" ${lines==2000?'selected':''}>2000行</option>
         </select>
         <button type="button" class="wctl" title="磁吸左半屏" onclick="snapWindowHalf(event, '${escHtml(aid)}', 'left')">◧</button>
         <button type="button" class="wctl" title="磁吸右半屏" onclick="snapWindowHalf(event, '${escHtml(aid)}', 'right')">◨</button>
@@ -1738,14 +1775,30 @@ function ensureWindowDOM(aid) {
       <span class="kbd-badge">⌨ 键盘直通已激活 (直接按键操控终端)</span>
       <button type="button" class="scroll-jump" id="jmp-${k}" onclick="scrollWinBottom('${escHtml(aid)}', true)">↓ 回到底部</button>
 
+      <div class="transcript-panel" id="trp-${k}">
+        <div class="tr-toolbar">
+          <span id="trinfo-${k}" style="color:var(--muted)">读取中...</span>
+          <div style="display:flex;gap:5px;align-items:center">
+            <input id="trq-${k}" placeholder="搜索对话内容..." oninput="renderTranscriptList('${escHtml(aid)}')"
+              style="background:#060a10;border:1px solid var(--bd);border-radius:5px;padding:2px 7px;font-size:11.5px;width:140px">
+            <button type="button" class="kbtn" onclick="loadTranscript('${escHtml(aid)}')">↻ 刷新</button>
+            <button type="button" class="kbtn" onclick="scrollTrBottom('${escHtml(aid)}')">↓ 最新</button>
+            <button type="button" class="kbtn kbtn-gold" onclick="toggleTranscript('${escHtml(aid)}')">🖥 返回实时终端</button>
+          </div>
+        </div>
+        <div class="tr-list" id="trlist-${k}"></div>
+      </div>
+
       <div class="key-bar">
         <div class="key-group">
           <button type="button" class="kbtn kbtn-warn" onclick="sendWinKey('${escHtml(aid)}', 'esc')" title="Esc: 中断生成 / 关闭面板">Esc</button>
           <button type="button" class="kbtn kbtn-gold" onclick="triggerSendNow('${escHtml(aid)}')" title="agy Send Now (Alt+M / ⌥M): 无需等本轮结束，当前工具步完成后立即插队发送">⚡Send Now</button>
           <button type="button" class="kbtn" onclick="sendSlashCmd('${escHtml(aid)}', '/model')" title="发送 /model 打开模型选择器，并激活键盘 ↑/↓/Enter 选择">🤖Model</button>
           <button type="button" class="kbtn" onclick="sendSlashCmd('${escHtml(aid)}', '/usage')" title="发送 /usage 查看当前套餐配额与用量">📊Usage</button>
-          <button type="button" class="kbtn" onclick="sendWinKey('${escHtml(aid)}', 'stab')" title="Shift+Tab: 切换 default / auto / plan 模式">S+Tab模式</button>
+          <button type="button" class="kbtn" onclick="sendWinKey('${escHtml(aid)}', 'stab')" title="Shift+Tab: 切换 default / auto / plan 模式">S+Tab</button>
           <button type="button" class="kbtn" onclick="sendWinKey('${escHtml(aid)}', 'ctrlo')" title="Ctrl+O: 展开/折叠工具调用详情">^O展开</button>
+          <button type="button" class="kbtn" onclick="sendWinKey('${escHtml(aid)}', 'pgup')" title="向上翻页 (适合 Claude 全屏模式看上文)">PgUp</button>
+          <button type="button" class="kbtn" onclick="sendWinKey('${escHtml(aid)}', 'pgdn')" title="向下翻页">PgDn</button>
           <button type="button" class="kbtn kbtn-ok" onclick="sendWinKey('${escHtml(aid)}', 'y')" title="确认弹窗同意 (y)">y</button>
           <button type="button" class="kbtn kbtn-warn" onclick="sendWinKey('${escHtml(aid)}', 'n')" title="确认弹窗拒绝 (n)">n</button>
           <button type="button" class="kbtn" onclick="sendWinKey('${escHtml(aid)}', 'up')">↑</button>
@@ -1969,6 +2022,106 @@ function changeWinLines(aid, val) {
 }
 function changeWinMode(aid, val) {
   if (STATE.windows[aid]) { STATE.windows[aid].mode = val; saveWindows(); }
+}
+
+async function resizeWinPty(aid, val) {
+  if (!val) return;
+  const w = STATE.windows[aid] || {};
+  const a = getAgent(aid);
+  const pane = w.pane || a?.pane_target || (aid.split('@')[0] + ':0.0');
+  const payload = (val === 'auto')
+    ? { agent: aid, pane, mode: 'auto' }
+    : { agent: aid, pane, mode: 'manual', rows: Number(val), cols: 125 };
+  const res = await api('/api/term/resize', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(payload)
+  });
+  if (!res.ok) alert(res.error || '调整画布高度失败');
+  setTimeout(() => pullBatchTerminals(true), 250);
+}
+
+/* --- Full Conversation Transcript Viewer --- */
+function toggleTranscript(aid) {
+  const k = domKey(aid);
+  const open = !STATE.transcriptOpen[aid];
+  STATE.transcriptOpen[aid] = open;
+  const scr = document.getElementById('scr-' + k);
+  const trp = document.getElementById('trp-' + k);
+  const btn = document.getElementById('trbtn-' + k);
+  const jmp = document.getElementById('jmp-' + k);
+  if (scr) scr.style.display = open ? 'none' : 'block';
+  if (jmp && open) jmp.style.display = 'none';
+  if (trp) trp.classList.toggle('open', open);
+  if (btn) {
+    btn.classList.toggle('kbtn-gold', open);
+    btn.textContent = open ? '🖥实时终端' : '📜完整记录';
+  }
+  if (open) loadTranscript(aid);
+}
+
+async function loadTranscript(aid) {
+  const k = domKey(aid);
+  const info = document.getElementById('trinfo-' + k);
+  if (info) info.textContent = '正在加载完整会话记录...';
+  const w = STATE.windows[aid] || {};
+  const a = getAgent(aid);
+  const pane = w.pane || a?.pane_target || (aid.split('@')[0] + ':0.0');
+  try {
+    const res = await api(`/api/term/transcript?agent=${encodeURIComponent(aid)}&pane=${encodeURIComponent(pane)}&limit=400`);
+    if (!res.ok) {
+      if (info) info.textContent = '加载失败: ' + (res.error || '');
+      return;
+    }
+    STATE.transcripts[aid] = res.turns || [];
+    const srcLabel = res.source === 'claude_jsonl' ? 'Claude 会话全量日志' : 'tmux 深度历史缓冲区';
+    if (info) info.textContent = `${srcLabel} · 共 ${STATE.transcripts[aid].length} 条记录`;
+    renderTranscriptList(aid, true);
+  } catch (e) {
+    if (info) info.textContent = '加载出错';
+  }
+}
+
+function renderTranscriptList(aid, scrollEnd = false) {
+  const k = domKey(aid);
+  const listEl = document.getElementById('trlist-' + k);
+  if (!listEl) return;
+  const q = (document.getElementById('trq-' + k)?.value || '').trim().toLowerCase();
+  const turns = (STATE.transcripts[aid] || []).filter(t => !q || (t.text || '').toLowerCase().includes(q));
+  if (!turns.length) {
+    listEl.innerHTML = `<div style="color:var(--muted);text-align:center;padding:24px">无匹配对话记录</div>`;
+    return;
+  }
+  listEl.innerHTML = turns.map((t, idx) => {
+    const roleLabel = t.role === 'user' ? '🧑 你 (User)' : (t.role === 'assistant' ? '🤖 Agent' : '🖥 终端历史');
+    const tsText = t.ts ? fmtIsoDate(t.ts) : '';
+    return `
+      <div class="tr-turn role-${escHtml(t.role)}">
+        <div class="tr-meta">
+          <strong>${roleLabel}</strong>
+          <div style="display:flex;align-items:center;gap:8px">
+            <span>${escHtml(tsText)}</span>
+            <button type="button" class="kbtn" onclick="copyTurnText('${escHtml(aid)}', ${idx})">复制</button>
+          </div>
+        </div>
+        <div class="tr-text">${escHtml(t.text)}</div>
+      </div>
+    `;
+  }).join('');
+  if (scrollEnd) scrollTrBottom(aid);
+}
+
+function scrollTrBottom(aid) {
+  const listEl = document.getElementById('trlist-' + domKey(aid));
+  if (listEl) listEl.scrollTop = listEl.scrollHeight;
+}
+
+function copyTurnText(aid, filteredIdx) {
+  const k = domKey(aid);
+  const q = (document.getElementById('trq-' + k)?.value || '').trim().toLowerCase();
+  const turns = (STATE.transcripts[aid] || []).filter(t => !q || (t.text || '').toLowerCase().includes(q));
+  const item = turns[filteredIdx];
+  if (item && navigator.clipboard) navigator.clipboard.writeText(item.text);
 }
 
 function insertCollab(aid, sel) {
@@ -2810,6 +2963,20 @@ def make_handler(store: BoardStore, relay: RelayManager, expected_token: str, tr
                         shutil.rmtree(tmp_parent, ignore_errors=True)
                     return
 
+                if path == "/api/term/transcript":
+                    agent_raw = qs.get("agent", [""])[0]
+                    _, node, sess = store.resolve_target(agent_raw)
+                    pane = qs.get("pane", [""])[0] or sess
+                    limit = int(qs.get("limit", ["400"])[0])
+                    rpc_base = store.get_node_rpc(node)
+                    code, resp = call_node_rpc(
+                        rpc_base,
+                        expected_token,
+                        "GET",
+                        f"/rpc/transcript?target={urllib.parse.quote(pane)}&limit={limit}",
+                    )
+                    return self._send_json(code, resp, set_cookie)
+
                 if path == "/api/term/capture":
                     agent_raw = qs.get("agent", [""])[0]
                     _, node, sess = store.resolve_target(agent_raw)
@@ -2965,6 +3132,24 @@ def make_handler(store: BoardStore, relay: RelayManager, expected_token: str, tr
                         "POST",
                         "/rpc/key",
                         {"target": pane, "key": str(body.get("key", ""))},
+                    )
+                    return self._send_json(code, resp, set_cookie)
+
+                if path == "/api/term/resize":
+                    _, node, sess = store.resolve_target(str(body.get("agent", "")))
+                    pane = str(body.get("pane", "")) or sess
+                    rpc_base = store.get_node_rpc(node)
+                    code, resp = call_node_rpc(
+                        rpc_base,
+                        expected_token,
+                        "POST",
+                        "/rpc/resize",
+                        {
+                            "target": pane,
+                            "mode": str(body.get("mode", "manual")),
+                            "rows": int(body.get("rows", 120)),
+                            "cols": int(body.get("cols", 125)),
+                        },
                     )
                     return self._send_json(code, resp, set_cookie)
 
