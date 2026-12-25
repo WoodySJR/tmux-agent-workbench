@@ -1780,10 +1780,15 @@ function focusWindow(aid) {
 
 function closeWindow(e, aid) {
   if (e) e.stopPropagation();
+  if (_ptyFitTimers[aid]) { clearTimeout(_ptyFitTimers[aid]); delete _ptyFitTimers[aid]; }
+  delete _lastPtyFit[aid];
   delete STATE.windows[aid];
   delete STATE.lastContent[aid];
   const el = document.getElementById('win-' + domKey(aid));
-  if (el) el.remove();
+  if (el) {
+    if (el._ptyResizeObserver) { try { el._ptyResizeObserver.disconnect(); } catch (err) {} }
+    el.remove();
+  }
   if (STATE.focusedId === aid) {
     const rem = Object.entries(STATE.windows).filter(([,w]) => !w.minimized).sort((a,b) => b[1].z - a[1].z);
     STATE.focusedId = rem.length ? rem[0][0] : '';
@@ -2114,6 +2119,13 @@ function ensureWindowDOM(aid) {
     STATE.pinnedBottom[aid] = dist < 32;
     document.getElementById('jmp-' + k).style.display = STATE.pinnedBottom[aid] ? 'none' : 'block';
   });
+  if (typeof ResizeObserver !== 'undefined') {
+    const ro = new ResizeObserver(() => scheduleFitWinPty(aid, 220));
+    ro.observe(scr);
+    el._ptyResizeObserver = ro;
+  } else {
+    scheduleFitWinPty(aid, 300);
+  }
 
   const tb = document.getElementById('tb-' + k);
   tb.addEventListener('dblclick', e => toggleMaximize(e, aid));
@@ -2307,14 +2319,80 @@ function cycleWinMode(aid) {
   saveWindows();
 }
 
+let _termCellCache = null;
+const _ptyFitTimers = {};
+const _lastPtyFit = {};
+window.addEventListener('resize', () => { _termCellCache = null; });
+
+function measureTermGrid(scr) {
+  if (!scr || scr.clientWidth < 120 || scr.clientHeight < 60) return null;
+  if (!_termCellCache) {
+    const probe = document.createElement('span');
+    probe.style.cssText = 'position:fixed;left:-9999px;top:-9999px;visibility:hidden;white-space:pre;font:12.5px/1.44 "JetBrains Mono","SF Mono",Menlo,Monaco,Consolas,monospace;';
+    probe.textContent = 'MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM';
+    document.body.appendChild(probe);
+    const rect = probe.getBoundingClientRect();
+    document.body.removeChild(probe);
+    const cw = (rect.width > 50) ? (rect.width / 50) : 7.55;
+    const ch = (rect.height > 8) ? rect.height : 18.0;
+    _termCellCache = { cw, ch };
+  }
+  const availW = Math.max(80, scr.clientWidth - 24);
+  const availH = Math.max(40, scr.clientHeight - 20);
+  const cols = Math.max(48, Math.min(250, Math.floor(availW / _termCellCache.cw) - 2));
+  const rows = Math.max(24, Math.min(200, Math.floor(availH / _termCellCache.ch)));
+  return { cols, rows };
+}
+
+function scheduleFitWinPty(aid, delayMs = 220) {
+  if (_ptyFitTimers[aid]) clearTimeout(_ptyFitTimers[aid]);
+  _ptyFitTimers[aid] = setTimeout(async () => {
+    if (document.body.classList.contains('dragging-active')) {
+      scheduleFitWinPty(aid, 180);
+      return;
+    }
+    const w = STATE.windows[aid];
+    if (!w || w.minimized || STATE.transcriptOpen[aid]) return;
+    const scr = document.getElementById('scr-' + domKey(aid));
+    const grid = measureTermGrid(scr);
+    if (!grid) return;
+    const targetCols = grid.cols;
+    const targetRows = (w.ptyRows && w.ptyRows >= 24) ? Number(w.ptyRows) : grid.rows;
+    const prev = _lastPtyFit[aid];
+    if (prev && Math.abs(prev.cols - targetCols) < 2 && Math.abs(prev.rows - targetRows) < 2) return;
+    _lastPtyFit[aid] = { cols: targetCols, rows: targetRows };
+    const a = getAgent(aid);
+    const pane = w.pane || a?.pane_target || (aid.split('@')[0] + ':0.0');
+    try {
+      const res = await api('/api/term/resize', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ agent: aid, pane, mode: 'fit', cols: targetCols, rows: targetRows })
+      });
+      if (res && res.ok) setTimeout(() => pullBatchTerminals(true), 160);
+    } catch (e) {}
+  }, delayMs);
+}
+
 async function resizeWinPty(aid, val) {
   if (!val) return;
   const w = STATE.windows[aid] || {};
+  const scr = document.getElementById('scr-' + domKey(aid));
+  const grid = measureTermGrid(scr);
+  const cols = grid ? grid.cols : 130;
+  if (val === 'auto') {
+    delete w.ptyRows;
+    delete _lastPtyFit[aid];
+    saveWindows();
+    scheduleFitWinPty(aid, 20);
+    return;
+  }
+  w.ptyRows = Number(val);
+  saveWindows();
+  _lastPtyFit[aid] = { cols, rows: w.ptyRows };
   const a = getAgent(aid);
   const pane = w.pane || a?.pane_target || (aid.split('@')[0] + ':0.0');
-  const payload = (val === 'auto')
-    ? { agent: aid, pane, mode: 'auto' }
-    : { agent: aid, pane, mode: 'manual', rows: Number(val), cols: 125 };
+  const payload = { agent: aid, pane, mode: 'manual', rows: w.ptyRows, cols };
   const res = await api('/api/term/resize', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},

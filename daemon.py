@@ -1002,14 +1002,26 @@ class NodeDaemon:
                     win_target = pane_target.rsplit(".", 1)[0]
                     if mode == "auto":
                         run_tmux("set-window-option", "-t", win_target, "window-size", "latest")
+                    elif mode == "fit":
+                        cols = max(48, min(cols, 260))
+                        cur_h = int(meta.get("pane_height") or 0)
+                        cur_w = int(meta.get("pane_width") or 0)
+                        if meta.get("alt_on") and cur_h >= 60:
+                            rows = max(rows, cur_h)
+                        rows = max(24, min(rows, 300))
+                        if abs(cols - cur_w) >= 2 or abs(rows - cur_h) >= 2:
+                            run_tmux("set-window-option", "-t", win_target, "window-size", "manual")
+                            r = run_tmux("resize-window", "-t", win_target, "-x", str(cols), "-y", str(rows))
+                            if r.returncode != 0:
+                                return self._json(500, {"ok": False, "error": r.stderr.strip()})
                     else:
                         rows = max(24, min(rows, 300))
-                        cols = max(80, min(cols, 260))
+                        cols = max(48, min(cols, 260))
                         run_tmux("set-window-option", "-t", win_target, "window-size", "manual")
                         r = run_tmux("resize-window", "-t", win_target, "-x", str(cols), "-y", str(rows))
                         if r.returncode != 0:
                             return self._json(500, {"ok": False, "error": r.stderr.strip()})
-                    return self._json(200, {"ok": True, "pane_target": pane_target, "rows": rows, "mode": mode})
+                    return self._json(200, {"ok": True, "pane_target": pane_target, "rows": rows, "cols": cols, "mode": mode})
 
                 if parsed.path == "/rpc/kill_session":
                     sess = str(body.get("session", "")).strip()
@@ -1043,7 +1055,7 @@ class NodeDaemon:
                     if existing:
                         return self._json(409, {"ok": False, "error": f"Session already exists on this node: {sess}"})
 
-                    r = run_tmux("new-session", "-d", "-s", sess, "-c", cwd)
+                    r = run_tmux("new-session", "-d", "-x", "130", "-y", "45", "-s", sess, "-c", cwd)
                     if r.returncode != 0:
                         return self._json(500, {"ok": False, "error": r.stderr.strip()})
 
