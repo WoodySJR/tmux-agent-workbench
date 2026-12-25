@@ -149,6 +149,17 @@ class BoardStore:
             raise ValueError(f"Node '{node}' has not reported a heartbeat or is offline")
         return url
 
+    def remove_agent(self, agent_id: str):
+        with self.cond:
+            with self._connect() as conn:
+                conn.execute("DELETE FROM agents WHERE agent_id = ?", (agent_id,))
+                conn.execute(
+                    "UPDATE messages SET status='cancelled', ack_note='Target tmux session terminated', defer_reason='' WHERE recipient = ? AND status = 'pending'",
+                    (agent_id,),
+                )
+            self.version += 1
+            self.cond.notify_all()
+
     def set_agent_color(self, agent_id: str, color: str):
         with self.lock:
             with self._connect() as conn:
@@ -937,6 +948,12 @@ WEB_HTML = r"""<!doctype html>
   @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
   .sess-name { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 600; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .cmd-chip { font-size: 10.5px; color: var(--muted); background: rgba(255,255,255,0.05); padding: 1px 5px; border-radius: 4px; flex-shrink: 0; }
+  .sess-kill-btn {
+    opacity: 0; background: transparent; border: 1px solid transparent; color: #f87171;
+    border-radius: 4px; padding: 0 4px; font-size: 11px; cursor: pointer; line-height: 1.3; transition: 0.12s;
+  }
+  .sess-row:hover .sess-kill-btn { opacity: 0.78; }
+  .sess-kill-btn:hover { opacity: 1 !important; background: rgba(239,68,68,0.18); border-color: rgba(239,68,68,0.45); }
 
   .sb-foot { padding: 8px 10px; border-top: 1px solid var(--bd); font-size: 11.5px; color: var(--muted); line-height: 1.45; }
 
@@ -1614,6 +1631,24 @@ function closeWindow(e, aid) {
   renderTaskbar();
 }
 
+async function killTmuxSession(e, aid) {
+  if (e) e.stopPropagation();
+  document.querySelectorAll('.win-menu-pop.open').forEach(x => x.classList.remove('open'));
+  const ok = confirm(`Permanently terminate background tmux session [${aid}]?\n\nThis will stop the running agent process inside tmux (to only hide the UI window, use top-right ✕).`);
+  if (!ok) return;
+  const res = await api('/api/term/kill_session', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ agent: aid })
+  });
+  if (!res.ok) {
+    alert(res.error || 'Failed to terminate tmux session');
+    return;
+  }
+  closeWindow(null, aid);
+  await refreshMeta();
+}
+
 function toggleMinimize(e, aid) {
   if (e) e.stopPropagation();
   const win = STATE.windows[aid];
@@ -1814,13 +1849,19 @@ function ensureWindowDOM(aid) {
             <button type="button" class="kbtn" onclick="snapWindowHalf(event, '${escHtml(aid)}', 'right')">◨ Right</button>
           </div>
         </div>
+        <div style="border-top:1px solid var(--bd);margin:3px 0"></div>
+        <button type="button" class="kbtn kbtn-warn" style="width:100%;justify-content:center;height:25px;font-weight:600"
+          onclick="killTmuxSession(event, '${escHtml(aid)}')"
+          title="Permanently terminate background tmux session (unlike top-right ✕ which only hides this UI window)">
+          🗑 Kill tmux Session
+        </button>
       </div>
       <div class="win-ctrls" onpointerdown="event.stopPropagation()">
         <button type="button" class="wctl" id="trbtn-${k}" onclick="toggleTranscript('${escHtml(aid)}')" title="Toggle full conversation transcript from turn #1">📜</button>
-        <button type="button" class="wctl" onclick="toggleWinMenu(event, '${k}')" title="Virtual PTY height, scrollback lines & half-screen snap">⋯</button>
+        <button type="button" class="wctl" onclick="toggleWinMenu(event, '${k}')" title="Window options / PTY height / Kill background tmux">⋯</button>
         <button type="button" class="wctl" title="Minimize to top taskbar" onclick="toggleMinimize(event, '${escHtml(aid)}')">—</button>
         <button type="button" class="wctl" title="Maximize / Restore" onclick="toggleMaximize(event, '${escHtml(aid)}')">□</button>
-        <button type="button" class="wctl wctl-close" title="Close window (keeps tmux session running)" onclick="closeWindow(event, '${escHtml(aid)}')">✕</button>
+        <button type="button" class="wctl wctl-close" title="Hide floating UI window only (keeps background tmux running)" onclick="closeWindow(event, '${escHtml(aid)}')">✕</button>
       </div>
     </div>
 
@@ -2757,6 +2798,7 @@ function renderSidebar() {
           <div style="display:flex;align-items:center;gap:4px">
             ${pendCnt ? `<span class="pill p-pending">${pendCnt}</span>` : ''}
             <span class="cmd-chip">${escHtml(a.cmd)}</span>
+            <button type="button" class="sess-kill-btn" title="Terminate this background tmux session" onclick="killTmuxSession(event, '${escHtml(a.agent_id)}')">🗑</button>
           </div>
         </div>
       `;
@@ -3356,6 +3398,9 @@ MOBILE_HTML = r"""<!doctype html>
         <option value="2000">2000 lines</option>
       </select>
     </div>
+    <div style="border-top:1px solid var(--bd);margin:14px 0 12px"></div>
+    <button type="button" class="btn" style="width:100%;color:#fca5a5;border-color:rgba(239,68,68,0.45);background:rgba(239,68,68,0.12)"
+      onclick="killMobileTmux()">🗑 Kill Background tmux Session</button>
   </div>
 </div>
 
@@ -3723,6 +3768,19 @@ function renderMobileTranscript(scrollEnd = false) {
 
 /* --- Sheets: Resize, Color, New Session --- */
 function openOptsSheet() { document.getElementById('optsSheet').classList.add('open'); }
+async function killMobileTmux() {
+  if (!STATE.curAgent) return;
+  const aid = STATE.curAgent;
+  document.getElementById('optsSheet').classList.remove('open');
+  if (!confirm(`Permanently terminate background tmux session [${aid}]? The running process will be stopped.`)) return;
+  const res = await api('/api/term/kill_session', {
+    method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ agent: aid })
+  });
+  if (!res.ok) { alert(res.error || 'Failed to kill session'); return; }
+  STATE.curAgent = '';
+  localStorage.removeItem('m_cur_agent');
+  await refreshMeta();
+}
 async function resizePty(val) {
   if (!STATE.curAgent) return;
   const a = getAgent(STATE.curAgent);
@@ -4260,6 +4318,20 @@ def make_handler(store: BoardStore, relay: RelayManager, expected_token: str, tr
                             "cols": int(body.get("cols", 125)),
                         },
                     )
+                    return self._send_json(code, resp, set_cookie)
+
+                if path == "/api/term/kill_session":
+                    canon, node, sess = store.resolve_target(str(body.get("agent", "")))
+                    rpc_base = store.get_node_rpc(node)
+                    code, resp = call_node_rpc(
+                        rpc_base,
+                        expected_token,
+                        "POST",
+                        "/rpc/kill_session",
+                        {"session": sess},
+                    )
+                    if code == 200 and resp.get("ok"):
+                        store.remove_agent(canon)
                     return self._send_json(code, resp, set_cookie)
 
                 if path == "/api/term/new_session":

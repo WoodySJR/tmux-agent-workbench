@@ -1011,6 +1011,22 @@ class NodeDaemon:
                             return self._json(500, {"ok": False, "error": r.stderr.strip()})
                     return self._json(200, {"ok": True, "pane_target": pane_target, "rows": rows, "mode": mode})
 
+                if parsed.path == "/rpc/kill_session":
+                    sess = str(body.get("session", "")).strip()
+                    if not sess:
+                        return self._json(400, {"ok": False, "error": "Missing session name"})
+                    existing = [p for p in list_all_local_panes() if p["session"] == sess]
+                    if not existing:
+                        return self._json(404, {"ok": False, "error": f"tmux session {sess} not found"})
+                    r = run_tmux("kill-session", "-t", sess)
+                    if r.returncode != 0:
+                        return self._json(500, {"ok": False, "error": r.stderr.strip() or "kill-session failed"})
+                    try:
+                        daemon_self.push_heartbeat_once()
+                    except Exception:
+                        pass
+                    return self._json(200, {"ok": True, "agent_id": f"{sess}@{daemon_self.node}"})
+
                 if parsed.path == "/rpc/new_session":
                     sess = str(body.get("session", "")).strip()
                     if not SESSION_NAME_RE.match(sess):
