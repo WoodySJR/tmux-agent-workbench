@@ -632,6 +632,10 @@ class RelayManager:
         self._cache_lock = threading.Lock()
         self._cache: dict[str, tuple[float, list[dict]]] = {}
         self._refreshing: set[str] = set()
+        # rel_full -> {"local_path": str, "size": int, "mod_time": str, "dir": str, "name": str, "error": str}
+        self._staging: dict[str, dict] = {}
+        self._stage_root = os.path.join(tempfile.gettempdir(), f"ab_relay_stage_{os.getuid()}")
+        os.makedirs(self._stage_root, exist_ok=True)
         if self.enabled and self.root:
             threading.Thread(target=self._bg_warmer_loop, daemon=True).start()
 
@@ -758,7 +762,7 @@ class RelayManager:
                     "path": sub,
                     "cached": True,
                     "cache_age_sec": cached_age,
-                    "items": items,
+                    "items": self._merge_staging(sub, items),
                 }
 
         items = self._fetch_and_store(sub)
@@ -770,8 +774,30 @@ class RelayManager:
             "path": sub,
             "cached": False,
             "cache_age_sec": 0.0,
-            "items": items,
+            "items": self._merge_staging(sub, items),
         }
+
+    def _merge_staging(self, sub: str, items: list[dict]) -> list[dict]:
+        with self._cache_lock:
+            staged = [v.copy() for v in self._staging.values() if v["dir"] == sub]
+        if not staged:
+            return items
+        staged_names = {s["name"] for s in staged}
+        merged = [
+            {
+                "name": s["name"],
+                "path": f"{sub}/{s['name']}".strip("/"),
+                "is_dir": False,
+                "size": s["size"],
+                "mod_time": s["mod_time"],
+                "mime": mimetypes.guess_type(s["name"])[0] or "",
+                "syncing": not bool(s.get("error")),
+                "sync_error": s.get("error", ""),
+            }
+            for s in staged
+        ] + [it for it in items if it["name"] not in staged_names]
+        merged.sort(key=lambda x: x.get("mod_time", ""), reverse=True)
+        return merged
 
     def open_download_stream(self, rel: str):
         """Return (filename, mime_type, file_like_or_popen, cleanup_fn)."""
@@ -782,6 +808,13 @@ class RelayManager:
         mime = mimetypes.guess_type(filename)[0] or "application/octet-stream"
         if filename.endswith(".md"):
             mime = "text/plain; charset=utf-8"
+
+        # Serve directly from local NVMe staging file if still syncing to cloud remote!
+        with self._cache_lock:
+            st_info = self._staging.get(sub)
+        if st_info and os.path.isfile(st_info["local_path"]):
+            fh = open(st_info["local_path"], "rb")
+            return (filename, mime, fh, fh.close)
 
         if self.backend == "rclone":
             target = self._rclone_target(sub)
@@ -839,40 +872,91 @@ class RelayManager:
         safe_name = os.path.basename(filename.replace("\\", "/")).strip()
         if not safe_name or safe_name in (".", ".."):
             raise ValueError("Invalid filename")
-        rel_full = f"{sanitize_rel_path(rel_dir)}/{safe_name}".strip("/")
+        sub_dir = sanitize_rel_path(rel_dir)
+        rel_full = f"{sub_dir}/{safe_name}".strip("/")
 
         if self.backend == "rclone":
-            target = self._rclone_target(rel_full)
-            proc = subprocess.Popen(
-                [self.rclone_bin, "rcat", target],
-                stdin=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
+            # Stage to local disk at full network speed first (avoids slow rclone rcat streaming & OAuth stall),
+            # then push to rclone in background with known file size & 64M chunk size!
+            fd, stage_path = tempfile.mkstemp(prefix="up_", suffix="_" + safe_name, dir=self._stage_root)
             rem = length
+            written = 0
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    while rem > 0:
+                        chunk = stream.read(min(262144, rem))
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        rem -= len(chunk)
+                        written += len(chunk)
+            except Exception:
+                try:
+                    os.remove(stage_path)
+                except OSError:
+                    pass
+                raise
+
+            mtime_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            with self._cache_lock:
+                old = self._staging.get(rel_full)
+                if old and os.path.exists(old["local_path"]):
+                    try:
+                        os.remove(old["local_path"])
+                    except OSError:
+                        pass
+                self._staging[rel_full] = {
+                    "local_path": stage_path,
+                    "size": written,
+                    "mod_time": mtime_iso,
+                    "dir": sub_dir,
+                    "name": safe_name,
+                    "error": "",
+                }
+
+            target = self._rclone_target(rel_full)
+
+            def _bg_rclone_push():
+                try:
+                    r = subprocess.run(
+                        [self.rclone_bin, "moveto", stage_path, target, "--drive-chunk-size", "64M"],
+                        capture_output=True,
+                        text=True,
+                        timeout=600,
+                    )
+                    if r.returncode != 0:
+                        with self._cache_lock:
+                            if rel_full in self._staging:
+                                self._staging[rel_full]["error"] = (r.stderr.strip() or "rclone sync failed")[:160]
+                        return
+                    try:
+                        self._fetch_and_store(sub_dir)
+                    except Exception:
+                        self.invalidate(sub_dir)
+                    with self._cache_lock:
+                        self._staging.pop(rel_full, None)
+                except Exception as exc:
+                    with self._cache_lock:
+                        if rel_full in self._staging:
+                            self._staging[rel_full]["error"] = str(exc)[:160]
+
+            threading.Thread(target=_bg_rclone_push, daemon=True).start()
+            return {"ok": True, "path": rel_full, "size": written, "syncing": True}
+
+        full = self._local_target(rel_full)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        rem = length
+        written = 0
+        with open(full, "wb") as f:
             while rem > 0:
-                chunk = stream.read(min(65536, rem))
+                chunk = stream.read(min(262144, rem))
                 if not chunk:
                     break
-                proc.stdin.write(chunk)
+                f.write(chunk)
                 rem -= len(chunk)
-            proc.stdin.close()
-            err = proc.stderr.read().decode("utf-8", errors="replace")
-            rc = proc.wait(timeout=60)
-            if rc != 0:
-                raise RuntimeError(err.strip() or "rclone upload failed")
-        else:
-            full = self._local_target(rel_full)
-            os.makedirs(os.path.dirname(full), exist_ok=True)
-            rem = length
-            with open(full, "wb") as f:
-                while rem > 0:
-                    chunk = stream.read(min(65536, rem))
-                    if not chunk:
-                        break
-                    f.write(chunk)
-                    rem -= len(chunk)
+                written += len(chunk)
         self.invalidate(rel_dir)
-        return {"ok": True, "path": rel_full, "size": length}
+        return {"ok": True, "path": rel_full, "size": written, "syncing": False}
 
     def make_dir(self, rel_parent: str, folder_name: str) -> dict:
         clean_name = folder_name.replace("\\", "/").strip().strip("/")
@@ -1357,6 +1441,16 @@ WEB_HTML = r"""<!doctype html>
             </div>
           </div>
           <div style="padding:7px 10px;border-bottom:1px solid var(--bd);background:var(--panel);display:flex;flex-direction:column;gap:6px">
+            <div id="relayUploadBox" style="display:none;background:#0b1322;border:1px solid #2563eb;border-radius:7px;padding:7px 9px;font-size:11.5px">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:4px">
+                <span id="upFileName" style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Uploading...</span>
+                <button type="button" class="kbtn kbtn-warn" onclick="abortRelayUpload()">Cancel</button>
+              </div>
+              <div style="height:6px;background:#162033;border-radius:99px;overflow:hidden;margin-bottom:4px">
+                <div id="upBarFill" style="height:100%;width:0%;background:linear-gradient(90deg,#3b82f6,#22d3ee);transition:width 0.12s"></div>
+              </div>
+              <div id="upStats" style="color:var(--muted);font-family:ui-monospace,monospace;font-size:11px">0%</div>
+            </div>
             <div id="relayCrumb" style="font-size:11.5px;color:var(--muted);display:flex;align-items:center;gap:4px;flex-wrap:wrap"></div>
             <div style="display:flex;gap:5px;align-items:center">
               <input id="relaySearch" placeholder="Filter files..." oninput="renderRelay()" style="flex:1;min-width:0;background:#070b11;border:1px solid var(--bd);border-radius:6px;padding:5px 8px;font-size:12px">
@@ -2752,11 +2846,14 @@ function renderRelay() {
     const prevBtn = isPreviewable(it.name)
       ? `<a class="btn btn-sm" href="/api/relay/download?path=${encPath}&inline=1" target="_blank" rel="noopener" title="Preview in browser">👁</a>`
       : '';
+    const syncBadge = it.syncing
+      ? `<span class="pill p-pending" style="margin-left:5px">☁️ Syncing</span>`
+      : (it.sync_error ? `<span class="pill p-cancelled" style="margin-left:5px" title="${escHtml(it.sync_error)}">⚠ Sync failed</span>` : '');
     return `
       <div class="mcard" style="padding:8px 10px;display:flex;align-items:center;gap:10px">
         ${logo}
         <div style="flex:1;min-width:0">
-          <div style="font-weight:600;word-break:break-all;font-size:12px">${escHtml(it.name)}</div>
+          <div style="font-weight:600;word-break:break-all;font-size:12px">${escHtml(it.name)}${syncBadge}</div>
           <div style="color:var(--muted);font-size:11px;margin-top:2px">${fmtBytes(it.size)} · ${fmtIsoDate(it.mod_time)}</div>
         </div>
         <div style="display:flex;gap:4px;flex-shrink:0">
@@ -2766,28 +2863,74 @@ function renderRelay() {
       </div>
     `;
   }).join('');
+  if (STATE.relayItems.some(x => x.syncing)) {
+    clearTimeout(STATE._syncPollTimer);
+    STATE._syncPollTimer = setTimeout(() => { if (STATE.drawerOpen && STATE.drawerTab === 'relay') loadRelay(STATE.relayPath, false); }, 3000);
+  }
+}
+
+let ACTIVE_XHR = null;
+function abortRelayUpload() {
+  if (ACTIVE_XHR) { ACTIVE_XHR.abort(); ACTIVE_XHR = null; }
+}
+
+function uploadSingleWithProgress(url, file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    ACTIVE_XHR = xhr;
+    const t0 = Date.now();
+    xhr.open('POST', url, true);
+    xhr.upload.onprogress = e => {
+      if (e.lengthComputable && onProgress) {
+        const elapsed = Math.max(0.1, (Date.now() - t0) / 1000);
+        const speed = e.loaded / elapsed;
+        const pct = Math.min(100, Math.round((e.loaded / e.total) * 100));
+        const eta = speed > 0 ? Math.max(0, Math.round((e.total - e.loaded) / speed)) : 0;
+        onProgress({ pct, loaded: e.loaded, total: e.total, speed, eta });
+      }
+    };
+    xhr.onload = () => {
+      ACTIVE_XHR = null;
+      try {
+        const res = JSON.parse(xhr.responseText || '{}');
+        if (xhr.status >= 200 && xhr.status < 300 && res.ok) resolve(res);
+        else reject(new Error(res.error || ('HTTP ' + xhr.status)));
+      } catch (err) { reject(err); }
+    };
+    xhr.onerror = () => { ACTIVE_XHR = null; reject(new Error('Network error')); };
+    xhr.onabort = () => { ACTIVE_XHR = null; reject(new Error('ABORTED')); };
+    xhr.send(file);
+  });
 }
 
 async function uploadRelayFiles(inputEl) {
   const files = [...(inputEl.files || [])];
   inputEl.value = '';
   if (!files.length) return;
-  const titleEl = document.getElementById('relayTitle');
-  const origTitle = titleEl.textContent;
+  const box = document.getElementById('relayUploadBox');
+  const fnEl = document.getElementById('upFileName');
+  const barEl = document.getElementById('upBarFill');
+  const stEl = document.getElementById('upStats');
+  box.style.display = 'block';
+
   for (let i = 0; i < files.length; i++) {
     const f = files[i];
-    titleEl.textContent = `⏳ Uploading (${i+1}/${files.length}): ${f.name}`;
+    fnEl.textContent = `(${i+1}/${files.length}) ${f.name}`;
+    barEl.style.width = '0%';
+    stEl.textContent = `0% · 0 B / ${fmtBytes(f.size)}`;
+    const url = `/api/relay/upload?dir=${encodeURIComponent(STATE.relayPath)}&name=${encodeURIComponent(f.name)}`;
     try {
-      const url = `/api/relay/upload?dir=${encodeURIComponent(STATE.relayPath)}&name=${encodeURIComponent(f.name)}`;
-      const r = await fetch(url, { method: 'POST', body: f });
-      const res = await r.json();
-      if (!res.ok) alert(`Upload failed for ${f.name}: ${res.error}`);
-    } catch (e) {
-      alert(`Upload error for ${f.name}`);
+      await uploadSingleWithProgress(url, f, p => {
+        barEl.style.width = p.pct + '%';
+        stEl.textContent = `${p.pct}% · ${fmtBytes(p.loaded)} / ${fmtBytes(p.total)} · ${fmtBytes(p.speed)}/s · ETA ${p.eta}s`;
+      });
+    } catch (err) {
+      if (err.message === 'ABORTED') break;
+      alert(`Upload failed for ${f.name}: ${err.message}`);
     }
   }
-  titleEl.textContent = origTitle;
-  loadRelay(STATE.relayPath, true);
+  box.style.display = 'none';
+  loadRelay(STATE.relayPath, false);
 }
 
 async function createRelayFolder() {
@@ -3380,6 +3523,16 @@ MOBILE_HTML = r"""<!doctype html>
               <button class="btn btn-sm" onclick="loadRelay(STATE.relayPath, true)">↻</button>
             </div>
           </div>
+          <div id="mUpBox" style="display:none;background:#0b1322;border:1px solid #2563eb;border-radius:9px;padding:8px 10px;margin-bottom:8px;font-size:12px">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px">
+              <span id="mUpName" style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Uploading...</span>
+              <button type="button" class="btn btn-sm" style="color:#fca5a5;padding:2px 7px" onclick="if(M_XHR){M_XHR.abort();M_XHR=null;}">Cancel</button>
+            </div>
+            <div style="height:6px;background:#162033;border-radius:99px;overflow:hidden;margin-bottom:4px">
+              <div id="mUpBar" style="height:100%;width:0%;background:linear-gradient(90deg,#3b82f6,#22d3ee)"></div>
+            </div>
+            <div id="mUpStat" style="color:var(--muted);font-family:ui-monospace,monospace;font-size:11px">0%</div>
+          </div>
           <div id="mRelayCrumb" style="font-size:12px;color:var(--muted);margin-bottom:8px;word-break:break-all"></div>
           <div style="display:flex;gap:6px">
             <input id="mRelaySearch" class="ctrl-input" placeholder="Filter files..." oninput="renderRelay()" style="flex:1;padding:7px 10px;font-size:14px">
@@ -3957,11 +4110,12 @@ function renderRelay() {
           <a class="btn btn-sm" href="/api/relay/download_zip?path=${enc}">📦.zip</a>
         </div>`;
     }
+    const sTag = it.syncing ? ` <span class="pill p-pending">☁️Syncing</span>` : '';
     return `
       <div class="m-card" style="display:flex;align-items:center;gap:10px;padding:10px">
         ${badge}
         <div style="flex:1;min-width:0">
-          <div style="font-weight:600;word-break:break-all;font-size:13px">${escHtml(it.name)}</div>
+          <div style="font-weight:600;word-break:break-all;font-size:13px">${escHtml(it.name)}${sTag}</div>
           <div style="color:var(--muted);font-size:11.5px;margin-top:2px">${fmtBytes(it.size)} · ${fmtDate(it.mod_time)}</div>
         </div>
         <div style="display:flex;gap:5px;flex-shrink:0">
@@ -3970,18 +4124,53 @@ function renderRelay() {
         </div>
       </div>`;
   }).join('') || `<div style="color:var(--muted);text-align:center;padding:24px">No files</div>`;
+  if (STATE.relayItems.some(x => x.syncing)) {
+    clearTimeout(STATE._mSyncT);
+    STATE._mSyncT = setTimeout(() => { if (STATE.tab === 'relay') loadRelay(STATE.relayPath, false); }, 3000);
+  }
 }
 
+let M_XHR = null;
 async function uploadFiles(inp) {
   const files = [...(inp.files || [])]; inp.value = '';
   if (!files.length) return;
-  const t = document.getElementById('mRelayTitle'); const orig = t.textContent;
+  const box = document.getElementById('mUpBox');
+  const nm = document.getElementById('mUpName');
+  const bar = document.getElementById('mUpBar');
+  const st = document.getElementById('mUpStat');
+  box.style.display = 'block';
+
   for (let i = 0; i < files.length; i++) {
-    t.textContent = `⏳ Uploading (${i+1}/${files.length})...`;
-    await fetch(`/api/relay/upload?dir=${encodeURIComponent(STATE.relayPath)}&name=${encodeURIComponent(files[i].name)}`, { method:'POST', body:files[i] });
+    const f = files[i];
+    nm.textContent = `(${i+1}/${files.length}) ${f.name}`;
+    bar.style.width = '0%';
+    st.textContent = `0% · ${fmtBytes(f.size)}`;
+    const url = `/api/relay/upload?dir=${encodeURIComponent(STATE.relayPath)}&name=${encodeURIComponent(f.name)}`;
+    try {
+      await new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest(); M_XHR = xhr; const t0 = Date.now();
+        xhr.open('POST', url, true);
+        xhr.upload.onprogress = e => {
+          if (e.lengthComputable) {
+            const sec = Math.max(0.1, (Date.now() - t0)/1000);
+            const spd = e.loaded / sec;
+            const pct = Math.min(100, Math.round((e.loaded / e.total) * 100));
+            bar.style.width = pct + '%';
+            st.textContent = `${pct}% · ${fmtBytes(e.loaded)}/${fmtBytes(e.total)} · ${fmtBytes(spd)}/s`;
+          }
+        };
+        xhr.onload = () => { M_XHR = null; xhr.status < 300 ? resolve() : reject(new Error('HTTP '+xhr.status)); };
+        xhr.onerror = () => { M_XHR = null; reject(new Error('Network error')); };
+        xhr.onabort = () => { M_XHR = null; reject(new Error('ABORTED')); };
+        xhr.send(f);
+      });
+    } catch (err) {
+      if (err.message === 'ABORTED') break;
+      alert(`Upload failed for ${f.name}: ${err.message}`);
+    }
   }
-  t.textContent = orig;
-  loadRelay(STATE.relayPath, true);
+  box.style.display = 'none';
+  loadRelay(STATE.relayPath, false);
 }
 
 async function createMobileFolder() {
