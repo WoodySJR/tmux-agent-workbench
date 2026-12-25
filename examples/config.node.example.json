@@ -1,0 +1,7 @@
+{
+  "node": "server-b",
+  "node_label": "Cloud Server B",
+  "hub_url": "http://100.64.0.10:8790",
+  "rpc_port": 8791,
+  "token": "REPLACE_WITH_SAME_TOKEN_AS_HUB"
+}

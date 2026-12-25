@@ -1,0 +1,3040 @@
+#!/usr/bin/env python3
+"""Tmux Agent Workbench - Hub Server (SQLite Message Board + Multi-Window Web Desktop).
+
+Features:
+1. Dynamic Multi-Machine Desktop Workbench: view & chat directly with any tmux agent
+   across Linux & macOS machines over Tailscale / WireGuard / LAN.
+2. Free-floating windows with 8-way resize, titlebar drag, edge snap, 1-click Auto-Tile Grid,
+   per-window custom accent colors (persisted across devices), full terminal keyboard shortcuts
+   passthrough (including Antigravity `agy` Send Now `Alt+M`), and single-request batch capture.
+3. Point-to-point & broadcast SQLite Message Board for agent-to-agent CLI communication.
+
+Zero third-party dependencies. All node names, IPs, and tokens are read from config.json.
+"""
+from __future__ import annotations
+import concurrent.futures
+import gzip
+import hmac
+import ipaddress
+import json
+import mimetypes
+import os
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+CONF_DIR = os.path.expanduser(os.environ.get("AGENT_BOARD_CONF", "~/.config/agent-board"))
+DB_PATH = os.path.join(CONF_DIR, "board.db")
+
+DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")
+LOOPBACK_NET = ipaddress.ip_network("127.0.0.0/8")
+RPC_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=10)
+
+AGENT_ONLINE_TTL = 45.0
+PING_PONG_WINDOW = 180.0
+PING_PONG_MAX = 8
+
+
+def load_config():
+    os.makedirs(CONF_DIR, mode=0o700, exist_ok=True)
+    cfg_path = os.path.join(CONF_DIR, "config.json")
+    with open(cfg_path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+class BoardStore:
+    def __init__(self, db_path: str, cfg: dict):
+        self.db_path = db_path
+        self.cfg = cfg
+        self.lock = threading.Lock()
+        self.cond = threading.Condition(self.lock)
+        self.version = 1
+        self.node_aliases: dict[str, str] = {
+            k.lower(): v for k, v in cfg.get("node_aliases", {}).items()
+        }
+        self.node_rpc: dict[str, str] = dict(cfg.get("node_rpc", {}))
+        self.node_labels: dict[str, str] = dict(cfg.get("node_labels", {}))
+        self._init_db()
+
+    def _connect(self):
+        conn = sqlite3.connect(self.db_path, timeout=15, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        return conn
+
+    def _init_db(self):
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS nodes (
+                    node TEXT PRIMARY KEY,
+                    label TEXT NOT NULL DEFAULT '',
+                    rpc_url TEXT NOT NULL DEFAULT '',
+                    updated_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS agent_prefs (
+                    agent_id TEXT PRIMARY KEY,
+                    color TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS agents (
+                    agent_id TEXT PRIMARY KEY,
+                    node TEXT NOT NULL,
+                    session TEXT NOT NULL,
+                    pane_target TEXT NOT NULL,
+                    cmd TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    title TEXT NOT NULL DEFAULT '',
+                    preview TEXT NOT NULL DEFAULT '',
+                    cwd TEXT NOT NULL DEFAULT '',
+                    panes_json TEXT NOT NULL DEFAULT '[]',
+                    updated_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    sender TEXT NOT NULL,
+                    recipient TEXT NOT NULL,
+                    target_node TEXT NOT NULL DEFAULT '',
+                    target_session TEXT NOT NULL DEFAULT '',
+                    kind TEXT NOT NULL DEFAULT 'dm',
+                    priority TEXT NOT NULL DEFAULT 'normal',
+                    subject TEXT NOT NULL DEFAULT '',
+                    body TEXT NOT NULL,
+                    reply_to INTEGER,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    defer_reason TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    delivered_at REAL,
+                    acked_at REAL,
+                    ack_note TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_msg_target_status
+                    ON messages(target_node, status, id);
+                CREATE INDEX IF NOT EXISTS idx_msg_recipient
+                    ON messages(recipient, id);
+                """
+            )
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(agents)").fetchall()}
+            if "cwd" not in cols:
+                conn.execute("ALTER TABLE agents ADD COLUMN cwd TEXT NOT NULL DEFAULT ''")
+            if "panes_json" not in cols:
+                conn.execute("ALTER TABLE agents ADD COLUMN panes_json TEXT NOT NULL DEFAULT '[]'")
+
+            for r in conn.execute("SELECT node, label, rpc_url FROM nodes").fetchall():
+                if r["rpc_url"] and r["node"] not in self.node_rpc:
+                    self.node_rpc[r["node"]] = r["rpc_url"]
+                if r["label"] and r["node"] not in self.node_labels:
+                    self.node_labels[r["node"]] = r["label"]
+
+    def normalize_node(self, raw: str) -> str:
+        key = raw.strip().lower()
+        return self.node_aliases.get(key, key)
+
+    def get_node_rpc(self, node: str) -> str:
+        n = self.normalize_node(node)
+        with self.lock:
+            url = self.node_rpc.get(n, "")
+        if not url:
+            raise ValueError(f"节点 '{node}' 尚未上报心跳或未连接")
+        return url
+
+    def set_agent_color(self, agent_id: str, color: str):
+        with self.lock:
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO agent_prefs(agent_id, color) VALUES (?, ?)
+                    ON CONFLICT(agent_id) DO UPDATE SET color=excluded.color
+                    """,
+                    (agent_id.strip(), color.strip()[:32]),
+                )
+
+    def update_heartbeat(self, node: str, panes: list[dict], rpc_url: str = "", node_label: str = ""):
+        now = time.time()
+        node = self.normalize_node(node)
+        with self.cond:
+            if rpc_url:
+                self.node_rpc[node] = rpc_url.rstrip("/")
+            if node_label:
+                self.node_labels[node] = node_label.strip()
+            eff_label = self.node_labels.get(node, node)
+            eff_rpc = self.node_rpc.get(node, "")
+
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO nodes(node, label, rpc_url, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(node) DO UPDATE SET
+                        label=CASE WHEN excluded.label != '' THEN excluded.label ELSE nodes.label END,
+                        rpc_url=CASE WHEN excluded.rpc_url != '' THEN excluded.rpc_url ELSE nodes.rpc_url END,
+                        updated_at=excluded.updated_at
+                    """,
+                    (node, eff_label, eff_rpc, now),
+                )
+                seen_ids = []
+                for p in panes:
+                    sess = str(p.get("session", "")).strip()
+                    if not sess:
+                        continue
+                    aid = f"{sess}@{node}"
+                    seen_ids.append(aid)
+                    p_rpc = str(p.get("rpc_url", "")).strip()
+                    if p_rpc:
+                        self.node_rpc[node] = p_rpc.rstrip("/")
+                    conn.execute(
+                        """
+                        INSERT INTO agents(
+                            agent_id, node, session, pane_target, cmd, state,
+                            title, preview, cwd, panes_json, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(agent_id) DO UPDATE SET
+                            pane_target=excluded.pane_target,
+                            cmd=excluded.cmd,
+                            state=excluded.state,
+                            title=excluded.title,
+                            preview=excluded.preview,
+                            cwd=excluded.cwd,
+                            panes_json=excluded.panes_json,
+                            updated_at=excluded.updated_at
+                        """,
+                        (
+                            aid,
+                            node,
+                            sess,
+                            str(p.get("pane_target", f"{sess}:0.0")),
+                            str(p.get("cmd", "")),
+                            str(p.get("state", "unknown")),
+                            str(p.get("title", "")),
+                            str(p.get("preview", ""))[:1200],
+                            str(p.get("cwd", "")),
+                            json.dumps(p.get("panes", []), ensure_ascii=False),
+                            now,
+                        ),
+                    )
+                if seen_ids:
+                    placeholders = ",".join("?" for _ in seen_ids)
+                    conn.execute(
+                        f"DELETE FROM agents WHERE node = ? AND agent_id NOT IN ({placeholders})",
+                        [node, *seen_ids],
+                    )
+                else:
+                    conn.execute("DELETE FROM agents WHERE node = ?", (node,))
+
+    def list_nodes(self) -> list[dict]:
+        now = time.time()
+        with self.lock:
+            with self._connect() as conn:
+                rows = conn.execute("SELECT * FROM nodes ORDER BY node ASC").fetchall()
+            known = {r["node"]: dict(r) for r in rows}
+            for n, lbl in self.node_labels.items():
+                if n not in known:
+                    known[n] = {"node": n, "label": lbl, "rpc_url": self.node_rpc.get(n, ""), "updated_at": 0}
+                elif lbl:
+                    known[n]["label"] = lbl
+
+        order = self.cfg.get("node_order", [])
+        def sort_key(item):
+            n = item["node"]
+            return (order.index(n) if n in order else 999, n)
+
+        out = []
+        for d in sorted(known.values(), key=sort_key):
+            age = (now - d["updated_at"]) if d["updated_at"] else 999999
+            d["online"] = age <= AGENT_ONLINE_TTL
+            d["label"] = d.get("label") or d["node"]
+            out.append(d)
+        return out
+
+    def list_agents(self, include_stale: bool = False) -> list[dict]:
+        now = time.time()
+        with self.lock:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT * FROM agents ORDER BY node ASC, session ASC"
+                ).fetchall()
+                prefs = {
+                    r["agent_id"]: r["color"]
+                    for r in conn.execute("SELECT agent_id, color FROM agent_prefs").fetchall()
+                }
+        out = []
+        for r in rows:
+            d = dict(r)
+            age = now - d["updated_at"]
+            d["online"] = age <= AGENT_ONLINE_TTL
+            d["age_sec"] = round(age, 1)
+            d["color"] = prefs.get(d["agent_id"], "")
+            try:
+                d["panes"] = json.loads(d.pop("panes_json", "[]"))
+            except Exception:
+                d["panes"] = []
+            if include_stale or d["online"]:
+                out.append(d)
+        return out
+
+    def resolve_target(self, raw_target: str) -> tuple[str, str, str]:
+        t = raw_target.strip()
+        if t in ("*", "all", "#board", "board"):
+            return ("#board", "", "")
+
+        node = ""
+        session = ""
+        if "@" in t:
+            session, node = t.rsplit("@", 1)
+        elif "/" in t:
+            node, session = t.split("/", 1)
+        elif ":" in t:
+            node, session = t.split(":", 1)
+        else:
+            session = t
+
+        session = session.strip()
+        if not session:
+            raise ValueError(f"无效的目标名称: {raw_target}")
+
+        if node:
+            node = self.normalize_node(node)
+            return (f"{session}@{node}", node, session)
+
+        online = self.list_agents(include_stale=False)
+        matches = [a for a in online if a["session"] == session]
+        if len(matches) == 1:
+            m = matches[0]
+            return (m["agent_id"], m["node"], m["session"])
+        if len(matches) > 1:
+            choices = ", ".join(m["agent_id"] for m in matches)
+            raise ValueError(
+                f"重名冲突：多台机器同时存在 '{session}' ({choices})，请显式指定节点，例如 {matches[0]['agent_id']}"
+            )
+
+        avail = ", ".join(a["agent_id"] for a in online) or "当前无在线 tmux 会话"
+        raise ValueError(
+            f"未找到在线 tmux 会话 '{session}'（如目标尚未启动，请写 '{session}@<节点名>' 预先投递）。当前在线: {avail}"
+        )
+
+    def create_message(self, payload: dict) -> dict:
+        sender = str(payload.get("sender", "")).strip() or "web@board"
+        if "@" in sender:
+            s_sess, s_node = sender.rsplit("@", 1)
+            sender = f"{s_sess.strip()}@{self.normalize_node(s_node)}"
+
+        raw_recipient = str(payload.get("recipient", "")).strip()
+        if not raw_recipient:
+            raise ValueError("缺少收件人 recipient")
+
+        kind = str(payload.get("kind", "dm")).strip().lower()
+        if kind not in ("dm", "note", "broadcast"):
+            raise ValueError(f"未知消息类型 kind={kind}")
+
+        if kind == "broadcast" or raw_recipient in ("*", "all", "#board", "board"):
+            recipient, target_node, target_session = ("#board", "", "")
+            kind = "broadcast"
+        else:
+            recipient, target_node, target_session = self.resolve_target(raw_recipient)
+
+        priority = str(payload.get("priority", "normal")).strip().lower()
+        if priority not in ("normal", "urgent"):
+            priority = "normal"
+
+        body = str(payload.get("body", ""))
+        if not body.strip():
+            raise ValueError("消息内容 body 不能为空")
+
+        subject = str(payload.get("subject", "")).strip()
+        if not subject:
+            first_line = " ".join(body.strip().splitlines()[0].split())
+            subject = first_line[:72] + ("…" if len(first_line) > 72 else "")
+
+        reply_to = payload.get("reply_to")
+        if reply_to is not None and str(reply_to).strip() != "":
+            reply_to = int(reply_to)
+        else:
+            reply_to = None
+
+        force = bool(payload.get("force", False))
+        now = time.time()
+
+        with self.cond:
+            with self._connect() as conn:
+                status = "pending" if kind == "dm" else "posted"
+                defer_reason = ""
+
+                if kind == "dm" and not force and sender != recipient:
+                    rows = conn.execute(
+                        """
+                        SELECT kind, status FROM messages
+                        WHERE created_at >= ?
+                          AND ((sender = ? AND recipient = ?) OR (sender = ? AND recipient = ?))
+                        ORDER BY id DESC LIMIT ?
+                        """,
+                        (
+                            now - PING_PONG_WINDOW,
+                            sender,
+                            recipient,
+                            recipient,
+                            sender,
+                            PING_PONG_MAX,
+                        ),
+                    ).fetchall()
+                    dm_unacked = [
+                        r for r in rows
+                        if r["kind"] == "dm" and r["status"] not in ("acked", "cancelled")
+                    ]
+                    if len(dm_unacked) >= PING_PONG_MAX:
+                        status = "throttled"
+                        defer_reason = (
+                            f"3分钟内 {sender} 与 {recipient} 连续自动唤醒已达 {PING_PONG_MAX} 条上限，已暂停自动敲入命令行防死循环（对方仍可 msg read 查看，或加 --force 发送）"
+                        )
+
+                cur = conn.execute(
+                    """
+                    INSERT INTO messages(
+                        sender, recipient, target_node, target_session,
+                        kind, priority, subject, body, reply_to,
+                        status, defer_reason, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        sender,
+                        recipient,
+                        target_node,
+                        target_session,
+                        kind,
+                        priority,
+                        subject,
+                        body,
+                        reply_to,
+                        status,
+                        defer_reason,
+                        now,
+                    ),
+                )
+                msg_id = cur.lastrowid
+                row = conn.execute(
+                    "SELECT * FROM messages WHERE id = ?", (msg_id,)
+                ).fetchone()
+
+            self.version += 1
+            self.cond.notify_all()
+            return dict(row)
+
+    def poll_pending(self, node: str, wait_sec: float, client_version: int) -> dict:
+        node = self.normalize_node(node)
+        deadline = time.time() + max(0.0, min(wait_sec, 30.0))
+        with self.cond:
+            while True:
+                with self._connect() as conn:
+                    rows = conn.execute(
+                        """
+                        SELECT * FROM messages
+                        WHERE target_node = ? AND kind = 'dm' AND status = 'pending'
+                        ORDER BY id ASC LIMIT 50
+                        """,
+                        (node,),
+                    ).fetchall()
+                if rows or self.version != client_version:
+                    return {
+                        "version": self.version,
+                        "messages": [dict(r) for r in rows],
+                    }
+                rem = deadline - time.time()
+                if rem <= 0:
+                    return {"version": self.version, "messages": []}
+                self.cond.wait(timeout=rem)
+
+    def mark_delivered(self, msg_id: int) -> dict:
+        now = time.time()
+        with self.cond:
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    UPDATE messages
+                    SET status = CASE WHEN status IN ('acked', 'cancelled') THEN status ELSE 'delivered' END,
+                        defer_reason = '',
+                        delivered_at = COALESCE(delivered_at, ?)
+                    WHERE id = ?
+                    """,
+                    (now, msg_id),
+                )
+                row = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
+            if not row:
+                raise KeyError(f"消息 #{msg_id} 不存在")
+            self.version += 1
+            self.cond.notify_all()
+            return dict(row)
+
+    def mark_deferred(self, msg_id: int, reason: str) -> dict:
+        with self.lock:
+            with self._connect() as conn:
+                conn.execute(
+                    "UPDATE messages SET defer_reason = ? WHERE id = ? AND status = 'pending'",
+                    (reason[:200], msg_id),
+                )
+                row = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
+            if not row:
+                raise KeyError(f"消息 #{msg_id} 不存在")
+            return dict(row)
+
+    def mark_acked(self, msg_id: int, note: str = "", reader: str = "") -> dict:
+        now = time.time()
+        with self.cond:
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    UPDATE messages
+                    SET status = 'acked',
+                        acked_at = ?,
+                        ack_note = CASE WHEN ? != '' THEN ? ELSE ack_note END,
+                        defer_reason = ''
+                    WHERE id = ?
+                    """,
+                    (now, note, note, msg_id),
+                )
+                row = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
+            if not row:
+                raise KeyError(f"消息 #{msg_id} 不存在")
+            self.version += 1
+            self.cond.notify_all()
+            return dict(row)
+
+    def mark_cancelled(self, msg_id: int, note: str = "") -> dict:
+        now = time.time()
+        with self.cond:
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    UPDATE messages
+                    SET status = 'cancelled',
+                        acked_at = ?,
+                        ack_note = CASE WHEN ? != '' THEN ? ELSE '人工取消投递' END,
+                        defer_reason = ''
+                    WHERE id = ? AND status IN ('pending', 'throttled')
+                    """,
+                    (now, note, note, msg_id),
+                )
+                row = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
+            if not row:
+                raise KeyError(f"消息 #{msg_id} 不存在")
+            self.version += 1
+            self.cond.notify_all()
+            return dict(row)
+
+    def get_message(self, msg_id: int) -> dict:
+        with self.lock:
+            with self._connect() as conn:
+                row = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
+        if not row:
+            raise KeyError(f"消息 #{msg_id} 不存在")
+        return dict(row)
+
+    def list_messages(
+        self,
+        agent: str = "",
+        status: str = "",
+        limit: int = 80,
+        include_broadcast: bool = True,
+    ) -> list[dict]:
+        limit = max(1, min(int(limit), 300))
+        clauses = []
+        params: list = []
+        if agent:
+            if "@" in agent:
+                s, n = agent.rsplit("@", 1)
+                agent = f"{s.strip()}@{self.normalize_node(n)}"
+            if include_broadcast:
+                clauses.append("(recipient = ? OR sender = ? OR recipient = '#board')")
+                params.extend([agent, agent])
+            else:
+                clauses.append("(recipient = ? OR sender = ?)")
+                params.extend([agent, agent])
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self.lock:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    f"SELECT * FROM messages {where} ORDER BY id DESC LIMIT ?",
+                    [*params, limit],
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def call_node_rpc(rpc_base: str, token: str, method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
+    url = rpc_base.rstrip("/") + path
+    headers = {"Authorization": f"Bearer {token}"}
+    data = None
+    if body is not None:
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json; charset=utf-8"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with DIRECT_OPENER.open(req, timeout=10.0) as resp:
+            return (resp.status, json.loads(resp.read().decode("utf-8")))
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace")
+        try:
+            return (e.code, json.loads(raw))
+        except Exception:
+            return (e.code, {"ok": False, "error": raw})
+    except Exception as e:
+        return (502, {"ok": False, "error": f"节点守护进程连接失败 ({rpc_base}): {e}"})
+
+
+def sanitize_rel_path(rel: str) -> str:
+    cleaned = rel.replace("\\", "/").strip("/")
+    if not cleaned:
+        return ""
+    parts = [p for p in cleaned.split("/") if p and p != "."]
+    if any(p == ".." for p in parts):
+        raise ValueError("非法路径")
+    return "/".join(parts)
+
+
+class RelayManager:
+    """Configurable file relay browser/downloader/uploader ('rclone' remote or 'local' folder)
+    with in-memory caching + background pre-warming for instant (<5ms) directory opens.
+    """
+
+    CACHE_FRESH_SEC = 25.0
+    BG_REFRESH_SEC = 60.0
+
+    def __init__(self, cfg: dict):
+        rcfg = cfg.get("relay") or {}
+        self.enabled = bool(rcfg.get("enabled", bool(rcfg)))
+        self.backend = str(rcfg.get("type", "local")).lower()
+        self.root = str(rcfg.get("root", "")).strip()
+        self.title = str(rcfg.get("title", "文件中转区")).strip() or "文件中转区"
+        self.rclone_bin = shutil.which("rclone") or "/usr/local/bin/rclone"
+        self._cache_lock = threading.Lock()
+        self._cache: dict[str, tuple[float, list[dict]]] = {}
+        self._refreshing: set[str] = set()
+        if self.enabled and self.root:
+            threading.Thread(target=self._bg_warmer_loop, daemon=True).start()
+
+    def _bg_warmer_loop(self):
+        while True:
+            try:
+                self._fetch_and_store("")
+            except Exception:
+                pass
+            time.sleep(self.BG_REFRESH_SEC)
+
+    def _trigger_async_refresh(self, sub: str):
+        with self._cache_lock:
+            if sub in self._refreshing:
+                return
+            self._refreshing.add(sub)
+
+        def _worker():
+            try:
+                self._fetch_and_store(sub)
+            except Exception:
+                pass
+            finally:
+                with self._cache_lock:
+                    self._refreshing.discard(sub)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def invalidate(self, rel: str = ""):
+        sub = sanitize_rel_path(rel)
+        with self._cache_lock:
+            self._cache.pop(sub, None)
+
+    def _rclone_target(self, rel: str) -> str:
+        sub = sanitize_rel_path(rel)
+        base = self.root.rstrip("/")
+        return f"{base}/{sub}" if sub else base
+
+    def _local_target(self, rel: str) -> str:
+        base = os.path.realpath(os.path.expanduser(self.root))
+        os.makedirs(base, exist_ok=True)
+        sub = sanitize_rel_path(rel)
+        full = os.path.realpath(os.path.join(base, sub))
+        if full != base and not full.startswith(base + os.sep):
+            raise ValueError("非法路径越界")
+        return full
+
+    def _fetch_and_store(self, sub: str) -> list[dict]:
+        items = []
+        if self.backend == "rclone":
+            target = self._rclone_target(sub)
+            r = subprocess.run(
+                [self.rclone_bin, "lsjson", target, "--max-depth", "1", "--no-mimetype"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if r.returncode != 0:
+                raise RuntimeError(r.stderr.strip() or "rclone lsjson 失败")
+            raw_list = json.loads(r.stdout or "[]")
+            for it in raw_list:
+                name = it.get("Name", "")
+                if not name or name == ".DS_Store":
+                    continue
+                is_dir = bool(it.get("IsDir"))
+                items.append(
+                    {
+                        "name": name,
+                        "path": f"{sub}/{name}".strip("/"),
+                        "is_dir": is_dir,
+                        "size": int(it.get("Size", 0)),
+                        "mod_time": str(it.get("ModTime", "")),
+                        "mime": "inode/directory" if is_dir else (mimetypes.guess_type(name)[0] or ""),
+                    }
+                )
+        else:
+            full = self._local_target(sub)
+            if not os.path.isdir(full):
+                raise ValueError("目录不存在")
+            for name in os.listdir(full):
+                if name.startswith("."):
+                    continue
+                p = os.path.join(full, name)
+                st = os.stat(p)
+                is_dir = os.path.isdir(p)
+                mtime_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(st.st_mtime))
+                items.append(
+                    {
+                        "name": name,
+                        "path": f"{sub}/{name}".strip("/"),
+                        "is_dir": is_dir,
+                        "size": 0 if is_dir else int(st.st_size),
+                        "mod_time": mtime_iso,
+                        "mime": mimetypes.guess_type(name)[0] or "",
+                    }
+                )
+
+        items.sort(key=lambda x: x.get("mod_time", ""), reverse=True)
+        with self._cache_lock:
+            self._cache[sub] = (time.time(), items)
+        return items
+
+    def list_dir(self, rel: str = "", force_refresh: bool = False) -> dict:
+        if not self.enabled or not self.root:
+            return {"ok": True, "enabled": False, "title": self.title, "path": "", "items": []}
+        sub = sanitize_rel_path(rel)
+        cached_age = None
+        items = None
+
+        if not force_refresh:
+            with self._cache_lock:
+                entry = self._cache.get(sub)
+                if entry is not None:
+                    ts, items = entry
+                    cached_age = round(time.time() - ts, 1)
+            if items is not None:
+                if cached_age > self.CACHE_FRESH_SEC:
+                    self._trigger_async_refresh(sub)
+                return {
+                    "ok": True,
+                    "enabled": True,
+                    "backend": self.backend,
+                    "title": self.title,
+                    "path": sub,
+                    "cached": True,
+                    "cache_age_sec": cached_age,
+                    "items": items,
+                }
+
+        items = self._fetch_and_store(sub)
+        return {
+            "ok": True,
+            "enabled": True,
+            "backend": self.backend,
+            "title": self.title,
+            "path": sub,
+            "cached": False,
+            "cache_age_sec": 0.0,
+            "items": items,
+        }
+
+    def open_download_stream(self, rel: str):
+        """Return (filename, mime_type, file_like_or_popen, cleanup_fn)."""
+        sub = sanitize_rel_path(rel)
+        if not sub:
+            raise ValueError("缺少文件路径")
+        filename = os.path.basename(sub)
+        mime = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+        if filename.endswith(".md"):
+            mime = "text/plain; charset=utf-8"
+
+        if self.backend == "rclone":
+            target = self._rclone_target(sub)
+            proc = subprocess.Popen(
+                [self.rclone_bin, "cat", target],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            return (filename, mime, proc.stdout, lambda: proc.wait(timeout=3))
+        else:
+            full = self._local_target(sub)
+            if not os.path.isfile(full):
+                raise KeyError("文件不存在")
+            fh = open(full, "rb")
+            return (filename, mime, fh, fh.close)
+
+    def create_folder_zip(self, rel: str) -> tuple[str, str]:
+        """Download/pack a folder into a temp .zip file; return (zip_filename, temp_zip_path)."""
+        sub = sanitize_rel_path(rel)
+        folder_name = os.path.basename(sub) or "relay"
+        tmp_dir = tempfile.mkdtemp(prefix="ab_zip_")
+        stage_dir = os.path.join(tmp_dir, folder_name)
+        os.makedirs(stage_dir, exist_ok=True)
+
+        try:
+            if self.backend == "rclone":
+                target = self._rclone_target(sub)
+                r = subprocess.run(
+                    [self.rclone_bin, "copy", target, stage_dir],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                if r.returncode != 0:
+                    raise RuntimeError(r.stderr.strip() or "rclone copy 失败")
+            else:
+                src_dir = self._local_target(sub)
+                if not os.path.isdir(src_dir):
+                    raise KeyError("目录不存在")
+                stage_dir = src_dir
+
+            zip_path = os.path.join(tmp_dir, f"{folder_name}.zip")
+            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                for root, _, files in os.walk(stage_dir):
+                    for fn in files:
+                        abs_p = os.path.join(root, fn)
+                        arc_name = os.path.relpath(abs_p, stage_dir)
+                        zf.write(abs_p, os.path.join(folder_name, arc_name))
+            return (f"{folder_name}.zip", zip_path)
+        except Exception:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
+
+    def save_upload(self, rel_dir: str, filename: str, stream, length: int):
+        safe_name = os.path.basename(filename.replace("\\", "/")).strip()
+        if not safe_name or safe_name in (".", ".."):
+            raise ValueError("无效文件名")
+        rel_full = f"{sanitize_rel_path(rel_dir)}/{safe_name}".strip("/")
+
+        if self.backend == "rclone":
+            target = self._rclone_target(rel_full)
+            proc = subprocess.Popen(
+                [self.rclone_bin, "rcat", target],
+                stdin=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            rem = length
+            while rem > 0:
+                chunk = stream.read(min(65536, rem))
+                if not chunk:
+                    break
+                proc.stdin.write(chunk)
+                rem -= len(chunk)
+            proc.stdin.close()
+            err = proc.stderr.read().decode("utf-8", errors="replace")
+            rc = proc.wait(timeout=60)
+            if rc != 0:
+                raise RuntimeError(err.strip() or "rclone 上传失败")
+        else:
+            full = self._local_target(rel_full)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            rem = length
+            with open(full, "wb") as f:
+                while rem > 0:
+                    chunk = stream.read(min(65536, rem))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    rem -= len(chunk)
+        self.invalidate(rel_dir)
+        return {"ok": True, "path": rel_full, "size": length}
+
+
+WEB_HTML = r"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>Tmux Agent 多窗口总控工作台</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #080c12;
+    --canvas: #0b1018;
+    --sidebar: #0e1420;
+    --panel: #131b29;
+    --panel2: #192438;
+    --term-bg: #05080d;
+    --bd: #243147;
+    --fg: #e6edf3;
+    --muted: #8b98ad;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --danger: #ef4444;
+    --acc: #3b82f6;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; overflow: hidden; background: var(--bg); color: var(--fg); font: 13px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", Roboto, sans-serif; }
+  body.dragging-active { user-select: none !important; cursor: grabbing; }
+
+  .app { display: flex; height: 100vh; width: 100vw; overflow: hidden; }
+
+  /* Left Sidebar */
+  .sidebar {
+    width: 242px; min-width: 242px; background: var(--sidebar); border-right: 1px solid var(--bd);
+    display: flex; flex-direction: column; z-index: 60; transition: margin-left 0.18s ease;
+  }
+  .sidebar.collapsed { margin-left: -242px; }
+  .sb-head {
+    padding: 10px 12px; border-bottom: 1px solid var(--bd);
+    display: flex; justify-content: space-between; align-items: center; gap: 6px;
+  }
+  .brand { font-weight: 700; font-size: 14px; display: flex; align-items: center; gap: 7px; }
+  .live-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  .sb-tools { padding: 8px 10px; border-bottom: 1px solid var(--bd); }
+  .sb-search { width: 100%; background: #070b11; border: 1px solid var(--bd); color: var(--fg); border-radius: 7px; padding: 5px 9px; font-size: 12px; }
+  .sb-list { flex: 1; overflow-y: auto; padding: 8px 8px; }
+
+  .node-group { margin-bottom: 12px; }
+  .node-title {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 0 4px 5px; font-size: 10.5px; font-weight: 700; color: var(--muted); letter-spacing: 0.04em; text-transform: uppercase;
+  }
+  .node-badge {
+    padding: 1px 7px; border-radius: 99px; font-size: 10.5px; font-family: ui-monospace, monospace;
+    background: rgba(148,163,184,0.12); border: 1px solid rgba(148,163,184,0.28); color: #cbd5e1;
+  }
+
+  .sess-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 7px 9px; margin-bottom: 3px; border-radius: 7px; cursor: pointer;
+    border: 1px solid transparent; border-left: 3px solid var(--item-color, transparent);
+    transition: 0.12s;
+  }
+  .sess-row:hover { background: var(--panel2); }
+  .sess-row.is-open { background: rgba(255,255,255,0.04); border-color: rgba(148,163,184,0.25); border-left-color: var(--item-color, var(--acc)); }
+  .sess-row.is-focused { background: rgba(59,130,246,0.16); border-color: var(--item-color, var(--acc)); border-left-width: 4px; }
+  .sess-left { display: flex; align-items: center; gap: 7px; min-width: 0; }
+  .st-dot { width: 7.5px; height: 7.5px; border-radius: 50%; flex-shrink: 0; }
+  .dot-idle { background: var(--ok); }
+  .dot-busy { background: var(--warn); box-shadow: 0 0 6px var(--warn); animation: pulse 1.4s infinite; }
+  .dot-typing, .dot-confirm_wait { background: #eab308; }
+  .dot-non_agent { background: #64748b; }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+  .sess-name { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 600; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .cmd-chip { font-size: 10.5px; color: var(--muted); background: rgba(255,255,255,0.05); padding: 1px 5px; border-radius: 4px; flex-shrink: 0; }
+
+  .sb-foot { padding: 8px 10px; border-top: 1px solid var(--bd); font-size: 11.5px; color: var(--muted); line-height: 1.45; }
+
+  /* Common buttons */
+  button, select, input, textarea { font: inherit; color: var(--fg); }
+  .btn {
+    background: var(--panel2); border: 1px solid var(--bd); border-radius: 6px;
+    padding: 4px 9px; font-size: 12px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+    white-space: nowrap;
+  }
+  .btn:hover { border-color: #4c648a; background: #212f48; }
+  .btn.active { background: rgba(59,130,246,0.22); border-color: var(--acc); color: #93c5fd; }
+  .btn-primary { background: #2563eb; border-color: #3b82f6; color: #fff; font-weight: 600; }
+  .btn-primary:hover { background: #1d4ed8; }
+  .btn-amber { background: rgba(245, 158, 11, 0.18); border-color: rgba(245, 158, 11, 0.55); color: #fcd34d; font-weight: 600; }
+  .btn-amber:hover { background: rgba(245, 158, 11, 0.3); color: #fff; }
+  .btn-sm { padding: 2px 7px; font-size: 11.5px; border-radius: 5px; }
+
+  /* Center Desktop */
+  .main-area { flex: 1; display: flex; flex-direction: column; min-width: 0; background: var(--canvas); }
+  .top-bar {
+    height: 40px; background: var(--sidebar); border-bottom: 1px solid var(--bd);
+    display: flex; align-items: center; justify-content: space-between; padding: 0 10px; gap: 8px; z-index: 50;
+  }
+  .taskbar { display: flex; align-items: center; gap: 5px; overflow-x: auto; flex: 1; scrollbar-width: none; }
+  .taskbar::-webkit-scrollbar { display: none; }
+  .task-chip {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px;
+    border-radius: 6px; background: rgba(255,255,255,0.04); border: 1px solid var(--bd);
+    border-top: 2.5px solid var(--chip-color, var(--bd));
+    cursor: pointer; font-size: 12px; font-family: ui-monospace, monospace; white-space: nowrap;
+  }
+  .task-chip:hover { background: var(--panel2); }
+  .task-chip.focused { background: rgba(255,255,255,0.09); border-color: var(--chip-color, var(--acc)); color: #fff; font-weight: 600; }
+  .task-chip.minimized { opacity: 0.58; border-style: dashed; }
+  .task-chip .x { color: var(--muted); padding: 0 2px; border-radius: 3px; }
+  .task-chip .x:hover { color: #fff; background: rgba(255,255,255,0.14); }
+
+  .stage-row { flex: 1; display: flex; min-height: 0; position: relative; overflow: hidden; }
+
+  .desktop-canvas {
+    flex: 1; position: relative; overflow: auto;
+    background-color: var(--canvas);
+    background-image: radial-gradient(rgba(148, 163, 184, 0.1) 1px, transparent 1px);
+    background-size: 22px 22px;
+  }
+
+  .snap-ghost {
+    position: absolute; pointer-events: none; z-index: 99990;
+    background: rgba(59, 130, 246, 0.18); border: 2px dashed rgba(96, 165, 250, 0.85);
+    border-radius: 10px; display: none; transition: all 0.08s ease;
+  }
+
+  /* Floating Resizable Colored Window */
+  .fwin {
+    --win-color: #3b82f6;
+    position: absolute; display: flex; flex-direction: column;
+    background: var(--panel);
+    border: 1.5px solid color-mix(in srgb, var(--win-color) 48%, #1e293b);
+    border-top: 3px solid var(--win-color);
+    border-radius: 10px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+    overflow: hidden; min-width: 330px; min-height: 240px;
+  }
+  .fwin.focused {
+    border-color: var(--win-color);
+    box-shadow: 0 16px 44px rgba(0, 0, 0, 0.75), 0 0 16px color-mix(in srgb, var(--win-color) 32%, transparent);
+  }
+  .fwin.minimized { display: none !important; }
+  .fwin.maximized {
+    left: 0 !important; top: 0 !important; width: 100% !important; height: 100% !important;
+    border-radius: 0;
+  }
+
+  .win-titlebar {
+    height: 34px; min-height: 34px; padding: 0 8px 0 10px;
+    background: linear-gradient(90deg, color-mix(in srgb, var(--win-color) 22%, #131b29) 0%, #131b29 75%);
+    border-bottom: 1px solid color-mix(in srgb, var(--win-color) 30%, var(--bd));
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    cursor: grab; user-select: none; position: relative;
+  }
+  .fwin.focused .win-titlebar {
+    background: linear-gradient(90deg, color-mix(in srgb, var(--win-color) 34%, #152033) 0%, #152033 80%);
+  }
+  .win-titlebar:active { cursor: grabbing; }
+  .win-title-left { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1; }
+  .win-id-tag {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 700; font-size: 12px;
+    padding: 1px 7px; border-radius: 99px; color: #fff;
+    background: color-mix(in srgb, var(--win-color) 38%, rgba(0,0,0,0.4));
+    border: 1px solid color-mix(in srgb, var(--win-color) 65%, transparent);
+    white-space: nowrap;
+  }
+  .color-dot-btn {
+    width: 14px; height: 14px; border-radius: 50%; background: var(--win-color);
+    border: 2px solid rgba(255,255,255,0.8); cursor: pointer; flex-shrink: 0; padding: 0;
+  }
+  .color-dot-btn:hover { transform: scale(1.15); }
+  .color-popover {
+    position: absolute; top: 34px; left: 10px; z-index: 60;
+    background: #0f1623; border: 1px solid var(--bd); border-radius: 8px;
+    padding: 6px 8px; display: none; gap: 6px; align-items: center;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.65);
+  }
+  .color-popover.open { display: flex; }
+  .swatch {
+    width: 18px; height: 18px; border-radius: 50%; cursor: pointer;
+    border: 2px solid rgba(255,255,255,0.25); transition: transform 0.1s;
+  }
+  .swatch:hover { transform: scale(1.2); border-color: #fff; }
+
+  .win-cwd { color: var(--muted); font-family: ui-monospace, monospace; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .win-ctrls { display: flex; align-items: center; gap: 3px; flex-shrink: 0; }
+  .wctl {
+    background: transparent; border: 1px solid transparent; color: var(--muted);
+    width: 24px; height: 22px; border-radius: 5px; cursor: pointer; font-size: 12px;
+    display: inline-flex; align-items: center; justify-content: center; padding: 0;
+  }
+  .wctl:hover { background: rgba(255,255,255,0.12); color: #fff; }
+  .wctl-close:hover { background: #dc2626; color: #fff; }
+
+  .win-body { flex: 1; display: flex; flex-direction: column; min-height: 0; position: relative; background: var(--term-bg); }
+  .term-screen {
+    flex: 1; overflow-y: auto; overflow-x: auto;
+    padding: 10px 12px; margin: 0;
+    font: 12.5px/1.44 "JetBrains Mono", "SF Mono", Menlo, Monaco, Consolas, "PingFang SC", monospace;
+    white-space: pre-wrap; word-break: break-word; color: #dbe5f0;
+    user-select: text; outline: none;
+  }
+  .term-screen:focus {
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--win-color) 55%, transparent);
+  }
+  .kbd-badge {
+    position: absolute; top: 6px; right: 14px; z-index: 9; pointer-events: none;
+    background: rgba(37, 99, 235, 0.25); border: 1px solid rgba(96, 165, 250, 0.5);
+    color: #93c5fd; border-radius: 99px; padding: 1px 8px; font-size: 10.5px; display: none;
+  }
+  .term-screen:focus + .kbd-badge { display: inline-block; }
+
+  .scroll-jump {
+    position: absolute; right: 14px; bottom: 98px; z-index: 8;
+    background: rgba(37, 99, 235, 0.92); color: #fff; border: 1px solid #60a5fa;
+    border-radius: 99px; padding: 3px 11px; font-size: 11.5px; cursor: pointer;
+    box-shadow: 0 4px 12px rgba(0,0,0,0.45); display: none;
+  }
+
+  .key-bar {
+    padding: 4px 8px; background: var(--sidebar); border-top: 1px solid var(--bd);
+    display: flex; align-items: center; justify-content: space-between; gap: 4px; flex-wrap: wrap;
+  }
+  .key-group { display: flex; gap: 3px; flex-wrap: wrap; align-items: center; }
+  .kbtn {
+    background: #161f30; border: 1px solid #2a3954; color: #cbd5e1; border-radius: 4px;
+    padding: 2px 6px; font-size: 11px; font-family: ui-monospace, monospace; cursor: pointer;
+  }
+  .kbtn:hover { background: #22304a; border-color: var(--acc); color: #fff; }
+  .kbtn-warn { color: #fca5a5; border-color: rgba(239,68,68,0.35); }
+  .kbtn-gold { color: #fcd34d; border-color: rgba(245,158,11,0.45); background: rgba(245,158,11,0.12); font-weight: 600; }
+  .kbtn-gold:hover { background: rgba(245,158,11,0.26); color: #fff; }
+  .kbtn-ok { color: #86efac; border-color: rgba(34,197,94,0.38); }
+
+  .chat-dock {
+    padding: 6px 8px 7px; background: var(--panel); border-top: 1px solid var(--bd);
+    display: flex; gap: 6px; align-items: flex-end;
+  }
+  .chat-input {
+    flex: 1; background: #060a10; border: 1px solid var(--bd); border-radius: 7px;
+    padding: 6px 9px; min-height: 38px; max-height: 150px; resize: vertical;
+    font: 12.5px/1.42 ui-monospace, SFMono-Regular, Menlo, "PingFang SC", monospace;
+  }
+  .chat-input:focus { outline: none; border-color: var(--win-color); }
+  .send-stack { display: flex; flex-direction: column; gap: 4px; }
+  .send-row { display: flex; gap: 4px; }
+
+  /* 8-Way Resize Handles */
+  .rh { position: absolute; z-index: 15; }
+  .rh-n { top: -3px; left: 10px; right: 10px; height: 7px; cursor: ns-resize; }
+  .rh-s { bottom: -3px; left: 10px; right: 10px; height: 7px; cursor: ns-resize; }
+  .rh-w { left: -3px; top: 10px; bottom: 10px; width: 7px; cursor: ew-resize; }
+  .rh-e { right: -3px; top: 10px; bottom: 10px; width: 7px; cursor: ew-resize; }
+  .rh-nw { top: -4px; left: -4px; width: 13px; height: 13px; cursor: nwse-resize; z-index: 16; }
+  .rh-ne { top: -4px; right: -4px; width: 13px; height: 13px; cursor: nesw-resize; z-index: 16; }
+  .rh-sw { bottom: -4px; left: -4px; width: 13px; height: 13px; cursor: nesw-resize; z-index: 16; }
+  .rh-se {
+    bottom: 0; right: 0; width: 16px; height: 16px; cursor: nwse-resize; z-index: 16;
+    background: linear-gradient(135deg, transparent 50%, var(--win-color) 50%);
+    opacity: 0.65; border-bottom-right-radius: 8px;
+  }
+
+  .canvas-hint {
+    position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    color: var(--muted); pointer-events: none; text-align: center; padding: 24px;
+  }
+
+  /* Right Message Board Drawer */
+  .board-drawer {
+    width: 340px; min-width: 340px; background: var(--sidebar); border-left: 1px solid var(--bd);
+    display: flex; flex-direction: column; min-height: 0; z-index: 45;
+  }
+  .board-drawer.hidden { display: none; }
+  .bd-head {
+    padding: 9px 12px; border-bottom: 1px solid var(--bd);
+    display: flex; justify-content: space-between; align-items: center; gap: 6px;
+  }
+  .bd-feed { flex: 1; overflow-y: auto; padding: 9px 10px; }
+  .mcard {
+    background: var(--panel); border: 1px solid var(--bd); border-radius: 8px;
+    padding: 9px 11px; margin-bottom: 8px; font-size: 12px;
+  }
+  .mcard-top { display: flex; justify-content: space-between; align-items: center; gap: 5px; flex-wrap: wrap; margin-bottom: 5px; }
+  .mcard-body {
+    background: #070b11; border: 1px solid #1b2538; border-radius: 6px; padding: 6px 8px;
+    white-space: pre-wrap; word-break: break-word; font: 11.8px/1.42 ui-monospace, monospace;
+  }
+  .pill { padding: 1px 6px; border-radius: 99px; font-size: 10.5px; font-weight: 600; border: 1px solid var(--bd); }
+  .p-idle, .p-delivered { color: #60a5fa; border-color: rgba(96,165,250,0.4); background: rgba(96,165,250,0.1); }
+  .p-pending, .p-busy { color: var(--warn); border-color: rgba(245,158,11,0.4); background: rgba(245,158,11,0.1); }
+  .p-acked { color: var(--muted); }
+  .p-cancelled, .p-throttled { color: #f87171; border-color: rgba(239,68,68,0.4); }
+
+  /* Modal */
+  .modal-mask {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.65); backdrop-filter: blur(4px);
+    display: none; align-items: center; justify-content: center; z-index: 99999;
+  }
+  .modal-mask.open { display: flex; }
+  .modal-card {
+    background: var(--panel); border: 1px solid var(--bd); border-radius: 12px;
+    width: 430px; max-width: 92vw; padding: 18px 20px;
+  }
+  .form-row { margin-bottom: 12px; }
+  .form-row label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 5px; font-weight: 600; }
+  .form-row input, .form-row select {
+    width: 100%; background: #070b11; border: 1px solid var(--bd); border-radius: 7px; padding: 7px 10px;
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- Left Sidebar -->
+  <aside class="sidebar" id="sidebar">
+    <div class="sb-head">
+      <div class="brand">
+        <span class="live-dot" id="liveDot"></span>
+        <span>Agent 多窗口工作台</span>
+      </div>
+      <button class="btn btn-primary btn-sm" onclick="openNewModal()">+ 新建</button>
+    </div>
+    <div class="sb-tools">
+      <input class="sb-search" id="sessFilter" placeholder="筛选窗口名 / 机器 / 进程..." oninput="renderSidebar()">
+    </div>
+    <div class="sb-list" id="sidebarNodes"></div>
+    <div class="sb-foot">
+      <div>• 点标题栏左侧 <b>彩色圆点</b> 自定义窗口配色</div>
+      <div>• 输入框 <b>Enter</b> 发送，<b>⌥M / Alt+M</b> 立即插队 (Send Now)</div>
+      <div>• 点击黑色终端区可直接用物理键盘按键操控 TUI</div>
+    </div>
+  </aside>
+
+  <!-- Main Multi-Window Desktop -->
+  <div class="main-area">
+    <div class="top-bar">
+      <button class="btn btn-sm" onclick="toggleSidebar()" title="展开/收起左侧导航栏">☰ 侧栏</button>
+      <div class="taskbar" id="taskbar"></div>
+      <div style="display:flex;gap:5px;align-items:center;flex-shrink:0">
+        <button class="btn btn-sm" onclick="tileWindows()" title="把所有打开的窗口自动网格平铺">⊞ 智能平铺</button>
+        <button class="btn btn-sm" onclick="cascadeWindows()" title="阶梯层叠排列所有窗口">❐ 层叠</button>
+        <select id="pollIntervalSel" class="btn btn-sm" onchange="restartTermPoll()" title="终端画面同步频率">
+          <option value="1000">实时 1s</option>
+          <option value="2000">刷新 2s</option>
+          <option value="0">暂停刷新</option>
+        </select>
+        <button class="btn btn-sm" id="btnRelay" onclick="switchDrawer('relay')">📁 中转区</button>
+        <button class="btn btn-sm" id="btnDrawer" onclick="switchDrawer('board')">💬 留言板 <span id="pendingBadge"></span></button>
+      </div>
+    </div>
+
+    <div class="stage-row">
+      <div class="desktop-canvas" id="canvas">
+        <div class="snap-ghost" id="snapGhost"></div>
+        <div class="canvas-hint" id="canvasHint">
+          <div style="font-size:16px;font-weight:650;color:var(--fg);margin-bottom:8px">跨机器多窗口自由工作台</div>
+          <div style="max-width:480px;line-height:1.65">
+            点击左侧任意机器的 tmux 会话即可在画布同时弹出多个 Agent 窗口。<br>
+            支持<b>自由拖拽</b>、<b>八方向缩放</b>、<b>每个窗口独立配色</b>、<b>Send Now (⌥M / Alt+M)</b> 与<b>终端物理键盘直通</b>。
+          </div>
+        </div>
+      </div>
+
+      <!-- Right Collapsible Drawer (Message Board + File Relay) -->
+      <aside class="board-drawer" id="boardDrawer" style="width:365px;min-width:365px">
+        <!-- Pane A: Message Board -->
+        <div id="paneBoard" style="display:flex;flex-direction:column;flex:1;min-height:0">
+          <div class="bd-head">
+            <strong style="font-size:13px">💬 Agent 跨机留言流</strong>
+            <div style="display:flex;gap:4px">
+              <select id="boardFilter" class="btn btn-sm" onchange="renderBoard()">
+                <option value="all">全部动态</option>
+                <option value="focused">仅焦点窗口</option>
+                <option value="queue">待投递队列</option>
+                <option value="board">公共板 #board</option>
+              </select>
+              <button class="btn btn-sm" onclick="refreshMeta()">↻</button>
+            </div>
+          </div>
+          <form style="padding:8px 10px;border-bottom:1px solid var(--bd);background:var(--panel)" onsubmit="postBoardQuick(event)">
+            <div style="display:flex;gap:5px;margin-bottom:5px">
+              <select id="quickTarget" style="flex:1;background:#070b11;border:1px solid var(--bd);border-radius:6px;padding:3px 6px;font-size:11.5px">
+                <option value="#board">#board (公共公告 · 不敲回车)</option>
+              </select>
+              <button type="submit" class="btn btn-primary btn-sm">发送</button>
+            </div>
+            <input id="quickBody" placeholder="发公共看板或向忙碌 Agent 排队留言..." style="width:100%;background:#070b11;border:1px solid var(--bd);border-radius:6px;padding:5px 8px;font-size:12px" required>
+          </form>
+          <div class="bd-feed" id="boardFeed"></div>
+        </div>
+
+        <!-- Pane B: File Relay Browser & Downloader -->
+        <div id="paneRelay" style="display:none;flex-direction:column;flex:1;min-height:0">
+          <div class="bd-head">
+            <strong style="font-size:13px" id="relayTitle">📁 文件中转区</strong>
+            <div style="display:flex;gap:4px">
+              <label class="btn btn-primary btn-sm" style="cursor:pointer">
+                ⬆ 上传
+                <input type="file" id="relayUploadInput" multiple style="display:none" onchange="uploadRelayFiles(this)">
+              </label>
+              <button class="btn btn-sm" onclick="loadRelay(STATE.relayPath, true)" title="强制从网盘拉取最新文件列表">↻</button>
+            </div>
+          </div>
+          <div style="padding:7px 10px;border-bottom:1px solid var(--bd);background:var(--panel);display:flex;flex-direction:column;gap:6px">
+            <div id="relayCrumb" style="font-size:11.5px;color:var(--muted);display:flex;align-items:center;gap:4px;flex-wrap:wrap"></div>
+            <input id="relaySearch" placeholder="搜索中转区文件名..." oninput="renderRelay()" style="width:100%;background:#070b11;border:1px solid var(--bd);border-radius:6px;padding:5px 8px;font-size:12px">
+          </div>
+          <div class="bd-feed" id="relayFeed"></div>
+        </div>
+      </aside>
+    </div>
+  </div>
+</div>
+
+<!-- New tmux session modal -->
+<div class="modal-mask" id="newModal" onclick="if(event.target===this)closeNewModal()">
+  <div class="modal-card">
+    <h3 style="margin:0 0 14px;font-size:15.5px">新建 Agent 窗口 (tmux)</h3>
+    <form onsubmit="createNewSession(event)">
+      <div class="form-row">
+        <label>选择目标机器</label>
+        <select id="newNode"></select>
+      </div>
+      <div class="form-row">
+        <label>tmux 窗口名称（同时作为该 Agent 的通信名字）</label>
+        <input id="newSessName" placeholder="例如: paper_rev 或 exp_v2" pattern="[A-Za-z0-9_.-]{1,40}" required>
+      </div>
+      <div class="form-row">
+        <label>启动 Agent 类型</label>
+        <select id="newAgentType">
+          <option value="agy">Antigravity (agy --dangerously-skip-permissions)</option>
+          <option value="claude">Claude Code (claude)</option>
+          <option value="codex">Codex CLI (codex)</option>
+          <option value="bash">纯 Shell 终端 (bash / zsh)</option>
+        </select>
+      </div>
+      <div class="form-row">
+        <label>工作目录 (可选)</label>
+        <input id="newCwd" value="~" placeholder="~ 或 ~/项目目录">
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px">
+        <button type="button" class="btn" onclick="closeNewModal()">取消</button>
+        <button type="submit" class="btn btn-primary" id="btnCreateSess">立即创建并弹出窗口</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<script>
+/* --- Palette for Per-Window Color Customization --- */
+const PALETTE = [
+  { hex: '#3b82f6', name: '深海蓝' },
+  { hex: '#10b981', name: '翡翠绿' },
+  { hex: '#a855f7', name: '星云紫' },
+  { hex: '#f59e0b', name: '琥珀橙' },
+  { hex: '#f43f5e', name: '珊瑚红' },
+  { hex: '#06b6d4', name: '极光青' },
+  { hex: '#ec4899', name: '霓虹粉' },
+  { hex: '#84cc16', name: '青柠绿' },
+];
+
+function hashColor(aid) {
+  let h = 0;
+  for (let i = 0; i < aid.length; i++) h = ((h << 5) - h + aid.charCodeAt(i)) | 0;
+  return PALETTE[Math.abs(h) % PALETTE.length].hex;
+}
+
+/* --- ANSI SGR Color -> HTML Renderer --- */
+const ANSI_16 = [
+  '#1e293b','#ef4444','#22c55e','#eab308','#3b82f6','#c084fc','#06b6d4','#e2e8f0',
+  '#64748b','#f87171','#4ade80','#facc15','#60a5fa','#e879f9','#22d3ee','#ffffff'
+];
+function xterm256(n) {
+  if (n < 16) return ANSI_16[n];
+  if (n >= 232) { const g = 8 + (n - 232) * 10; return `rgb(${g},${g},${g})`; }
+  n -= 16;
+  const r = Math.floor(n / 36), g = Math.floor((n % 36) / 6), b = n % 6;
+  const v = x => x === 0 ? 0 : 55 + x * 40;
+  return `rgb(${v(r)},${v(g)},${v(b)})`;
+}
+function escHtml(s) {
+  return (s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+function ansiToHtml(raw) {
+  if (!raw) return '';
+  const re = /\x1b\[([0-9;]*)m/g;
+  let out = '', last = 0, m;
+  let fg = null, bg = null, bold = false, dim = false, ul = false, open = false;
+  const styleStr = () => {
+    const st = [];
+    if (fg) st.push('color:' + fg);
+    if (bg) st.push('background-color:' + bg);
+    if (bold) st.push('font-weight:700');
+    if (dim) st.push('opacity:0.68');
+    if (ul) st.push('text-decoration:underline');
+    return st.join(';');
+  };
+  while ((m = re.exec(raw)) !== null) {
+    if (m.index > last) out += escHtml(raw.slice(last, m.index));
+    last = re.lastIndex;
+    const codes = m[1] === '' ? [0] : m[1].split(';').map(Number);
+    for (let i = 0; i < codes.length; i++) {
+      const c = codes[i];
+      if (c === 0) { fg = bg = null; bold = dim = ul = false; }
+      else if (c === 1) bold = true;
+      else if (c === 2) dim = true;
+      else if (c === 4) ul = true;
+      else if (c === 22) { bold = false; dim = false; }
+      else if (c === 24) ul = false;
+      else if (c >= 30 && c <= 37) fg = ANSI_16[c - 30];
+      else if (c === 39) fg = null;
+      else if (c >= 40 && c <= 47) bg = ANSI_16[c - 40];
+      else if (c === 49) bg = null;
+      else if (c >= 90 && c <= 97) fg = ANSI_16[c - 90 + 8];
+      else if (c >= 100 && c <= 107) bg = ANSI_16[c - 100 + 8];
+      else if (c === 38 || c === 48) {
+        const isFg = (c === 38);
+        if (codes[i + 1] === 5 && codes[i + 2] !== undefined) {
+          const col = xterm256(codes[i + 2]);
+          if (isFg) fg = col; else bg = col;
+          i += 2;
+        } else if (codes[i + 1] === 2 && codes[i + 4] !== undefined) {
+          const col = `rgb(${codes[i+2]},${codes[i+3]},${codes[i+4]})`;
+          if (isFg) fg = col; else bg = col;
+          i += 4;
+        }
+      }
+    }
+    if (open) { out += '</span>'; open = false; }
+    const st = styleStr();
+    if (st) { out += `<span style="${st}">`; open = true; }
+  }
+  if (last < raw.length) out += escHtml(raw.slice(last));
+  if (open) out += '</span>';
+  return out.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+}
+
+/* --- State --- */
+const STATE_NAMES = {
+  idle: '空闲', busy: '运行中', typing: '输入中', confirm_wait: '等确认', non_agent: 'Shell',
+  pending: '待投递', delivered: '已送达', posted: '公告', acked: '已结单', throttled: '限流', cancelled: '已取消'
+};
+
+let savedWins = {}, savedColors = {};
+try { savedWins = JSON.parse(localStorage.getItem('wb_windows_v2') || '{}'); } catch (e) {}
+try { savedColors = JSON.parse(localStorage.getItem('wb_colors_v1') || '{}'); } catch (e) {}
+
+const STATE = {
+  nodes: [],
+  agents: [],
+  messages: [],
+  windows: savedWins,
+  colors: savedColors,
+  zTop: Object.values(savedWins).reduce((m, w) => Math.max(m, w.z || 10), 10),
+  focusedId: localStorage.getItem('wb_focused_v2') || '',
+  sidebarCollapsed: localStorage.getItem('wb_sb_col') === '1',
+  drawerOpen: localStorage.getItem('wb_drawer_v2') === '1',
+  drawerTab: localStorage.getItem('wb_drawer_tab') || 'board',
+  relayPath: '',
+  relayItems: [],
+  relayLoading: false,
+  lastContent: {},
+  pinnedBottom: {},
+  termTimer: null,
+  pollBusy: false,
+};
+
+function saveWindows() {
+  localStorage.setItem('wb_windows_v2', JSON.stringify(STATE.windows));
+  localStorage.setItem('wb_colors_v1', JSON.stringify(STATE.colors));
+  localStorage.setItem('wb_focused_v2', STATE.focusedId || '');
+  localStorage.setItem('wb_sb_col', STATE.sidebarCollapsed ? '1' : '0');
+  localStorage.setItem('wb_drawer_v2', STATE.drawerOpen ? '1' : '0');
+  localStorage.setItem('wb_drawer_tab', STATE.drawerTab);
+}
+
+function getAgentColor(aid) {
+  const a = getAgent(aid);
+  return STATE.colors[aid] || (a && a.color) || hashColor(aid);
+}
+
+async function setAgentColor(aid, hex) {
+  STATE.colors[aid] = hex;
+  saveWindows();
+  const el = document.getElementById('win-' + domKey(aid));
+  if (el) el.style.setProperty('--win-color', hex);
+  const pop = document.getElementById('cpop-' + domKey(aid));
+  if (pop) pop.classList.remove('open');
+  renderSidebar();
+  renderTaskbar();
+  try {
+    await api('/api/agents/color', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ agent_id: aid, color: hex })
+    });
+  } catch (e) {}
+}
+
+function domKey(aid) {
+  return aid.replace(/[^A-Za-z0-9_-]/g, '_');
+}
+
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  return await r.json();
+}
+
+function getAgent(aid) {
+  return STATE.agents.find(a => a.agent_id === aid) || null;
+}
+
+/* --- Window Management --- */
+function defaultGeometry(index) {
+  const cv = document.getElementById('canvas');
+  const cw = Math.max(680, cv.clientWidth);
+  const ch = Math.max(460, cv.clientHeight);
+  const w = Math.min(Math.max(530, Math.floor(cw * 0.48)), cw - 30);
+  const h = Math.min(Math.max(410, Math.floor(ch * 0.63)), ch - 30);
+  const step = 34;
+  const x = Math.min(20 + (index % 6) * step, Math.max(10, cw - w - 16));
+  const y = Math.min(18 + (index % 6) * step, Math.max(10, ch - h - 16));
+  return { x, y, w, h };
+}
+
+function openWindow(aid) {
+  let win = STATE.windows[aid];
+  if (!win) {
+    const idx = Object.keys(STATE.windows).length;
+    const g = defaultGeometry(idx);
+    win = {
+      x: g.x, y: g.y, w: g.w, h: g.h,
+      z: ++STATE.zTop,
+      minimized: false,
+      maximized: false,
+      pane: '',
+      lines: 300,
+      mode: 'direct'
+    };
+    STATE.windows[aid] = win;
+  } else {
+    win.minimized = false;
+    win.z = ++STATE.zTop;
+  }
+  STATE.focusedId = aid;
+  STATE.pinnedBottom[aid] = true;
+  ensureWindowDOM(aid);
+  applyWindowGeometry(aid);
+  updateFocusStyles();
+  saveWindows();
+  renderSidebar();
+  renderTaskbar();
+  pullBatchTerminals(true);
+}
+
+function focusWindow(aid) {
+  const win = STATE.windows[aid];
+  if (!win) return;
+  if (win.minimized) win.minimized = false;
+  win.z = ++STATE.zTop;
+  STATE.focusedId = aid;
+  applyWindowGeometry(aid);
+  updateFocusStyles();
+  saveWindows();
+  renderSidebar();
+  renderTaskbar();
+  if (document.getElementById('boardFilter').value === 'focused') renderBoard();
+}
+
+function closeWindow(e, aid) {
+  if (e) e.stopPropagation();
+  delete STATE.windows[aid];
+  delete STATE.lastContent[aid];
+  const el = document.getElementById('win-' + domKey(aid));
+  if (el) el.remove();
+  if (STATE.focusedId === aid) {
+    const rem = Object.entries(STATE.windows).filter(([,w]) => !w.minimized).sort((a,b) => b[1].z - a[1].z);
+    STATE.focusedId = rem.length ? rem[0][0] : '';
+  }
+  updateFocusStyles();
+  updateCanvasHint();
+  saveWindows();
+  renderSidebar();
+  renderTaskbar();
+}
+
+function toggleMinimize(e, aid) {
+  if (e) e.stopPropagation();
+  const win = STATE.windows[aid];
+  if (!win) return;
+  win.minimized = !win.minimized;
+  if (!win.minimized) {
+    win.z = ++STATE.zTop;
+    STATE.focusedId = aid;
+  } else if (STATE.focusedId === aid) {
+    const rem = Object.entries(STATE.windows).filter(([,w]) => !w.minimized).sort((a,b) => b[1].z - a[1].z);
+    STATE.focusedId = rem.length ? rem[0][0] : '';
+  }
+  applyWindowGeometry(aid);
+  updateFocusStyles();
+  saveWindows();
+  renderTaskbar();
+}
+
+function toggleMaximize(e, aid) {
+  if (e) e.stopPropagation();
+  const win = STATE.windows[aid];
+  if (!win) return;
+  win.maximized = !win.maximized;
+  win.minimized = false;
+  win.z = ++STATE.zTop;
+  STATE.focusedId = aid;
+  applyWindowGeometry(aid);
+  updateFocusStyles();
+  saveWindows();
+}
+
+function snapWindowHalf(e, aid, side) {
+  if (e) e.stopPropagation();
+  const win = STATE.windows[aid];
+  if (!win) return;
+  const cv = document.getElementById('canvas');
+  const cw = cv.clientWidth, ch = cv.clientHeight;
+  win.maximized = false;
+  win.minimized = false;
+  win.y = 0;
+  win.h = ch;
+  win.w = Math.floor(cw / 2);
+  win.x = (side === 'left') ? 0 : cw - win.w;
+  win.z = ++STATE.zTop;
+  STATE.focusedId = aid;
+  applyWindowGeometry(aid);
+  updateFocusStyles();
+  saveWindows();
+}
+
+function tileWindows() {
+  const entries = Object.keys(STATE.windows).filter(id => !STATE.windows[id].minimized);
+  if (!entries.length) return;
+  const cv = document.getElementById('canvas');
+  const gap = 6;
+  const cw = cv.clientWidth - gap * 2;
+  const ch = cv.clientHeight - gap * 2;
+  const n = entries.length;
+  const cols = Math.ceil(Math.sqrt(n));
+  const rows = Math.ceil(n / cols);
+  const cellW = Math.floor((cw - gap * (cols - 1)) / cols);
+  const cellH = Math.floor((ch - gap * (rows - 1)) / rows);
+
+  entries.forEach((aid, idx) => {
+    const r = Math.floor(idx / cols);
+    const c = idx % cols;
+    const w = STATE.windows[aid];
+    w.maximized = false;
+    w.x = gap + c * (cellW + gap);
+    w.y = gap + r * (cellH + gap);
+    w.w = (r === rows - 1 && idx === n - 1 && c < cols - 1) ? (cw - c * (cellW + gap)) : cellW;
+    w.h = cellH;
+    applyWindowGeometry(aid);
+  });
+  saveWindows();
+}
+
+function cascadeWindows() {
+  const entries = Object.keys(STATE.windows).filter(id => !STATE.windows[id].minimized);
+  if (!entries.length) return;
+  const cv = document.getElementById('canvas');
+  const w = Math.min(680, Math.max(420, Math.floor(cv.clientWidth * 0.56)));
+  const h = Math.min(500, Math.max(320, Math.floor(cv.clientHeight * 0.66)));
+  entries.forEach((aid, idx) => {
+    const win = STATE.windows[aid];
+    win.maximized = false;
+    win.x = 18 + (idx % 8) * 34;
+    win.y = 16 + (idx % 8) * 32;
+    win.w = w;
+    win.h = h;
+    win.z = ++STATE.zTop;
+    applyWindowGeometry(aid);
+  });
+  STATE.focusedId = entries[entries.length - 1];
+  updateFocusStyles();
+  saveWindows();
+  renderTaskbar();
+}
+
+function applyWindowGeometry(aid) {
+  const win = STATE.windows[aid];
+  const el = document.getElementById('win-' + domKey(aid));
+  if (!win || !el) return;
+  el.style.setProperty('--win-color', getAgentColor(aid));
+  el.classList.toggle('minimized', !!win.minimized);
+  el.classList.toggle('maximized', !!win.maximized);
+  el.style.left = Math.max(0, Math.round(win.x)) + 'px';
+  el.style.top = Math.max(0, Math.round(win.y)) + 'px';
+  el.style.width = Math.max(330, Math.round(win.w)) + 'px';
+  el.style.height = Math.max(240, Math.round(win.h)) + 'px';
+  el.style.zIndex = String(win.z || 10);
+  updateCanvasHint();
+}
+
+function updateFocusStyles() {
+  for (const aid of Object.keys(STATE.windows)) {
+    const el = document.getElementById('win-' + domKey(aid));
+    if (el) el.classList.toggle('focused', aid === STATE.focusedId && !STATE.windows[aid].minimized);
+  }
+}
+
+function updateCanvasHint() {
+  const anyVisible = Object.values(STATE.windows).some(w => !w.minimized);
+  document.getElementById('canvasHint').style.display = anyVisible ? 'none' : 'flex';
+}
+
+/* --- Build Floating Window DOM + Shortcuts + Color Picker --- */
+function ensureWindowDOM(aid) {
+  const k = domKey(aid);
+  if (document.getElementById('win-' + k)) return;
+
+  const win = STATE.windows[aid];
+  const a = getAgent(aid);
+  const lines = win.lines || 300;
+  const mode = win.mode || 'direct';
+  STATE.pinnedBottom[aid] = true;
+
+  const el = document.createElement('div');
+  el.className = 'fwin';
+  el.id = 'win-' + k;
+  el.style.setProperty('--win-color', getAgentColor(aid));
+  el.addEventListener('pointerdown', () => {
+    if (STATE.focusedId !== aid) focusWindow(aid);
+  });
+
+  const swatchesHtml = PALETTE.map(p =>
+    `<span class="swatch" style="background:${p.hex}" title="${p.name}" onclick="setAgentColor('${escHtml(aid)}','${p.hex}')"></span>`
+  ).join('');
+
+  el.innerHTML = `
+    <div class="rh rh-n" data-dir="n"></div>
+    <div class="rh rh-s" data-dir="s"></div>
+    <div class="rh rh-w" data-dir="w"></div>
+    <div class="rh rh-e" data-dir="e"></div>
+    <div class="rh rh-nw" data-dir="nw"></div>
+    <div class="rh rh-ne" data-dir="ne"></div>
+    <div class="rh rh-sw" data-dir="sw"></div>
+    <div class="rh rh-se" data-dir="se"></div>
+
+    <div class="win-titlebar" id="tb-${k}">
+      <div class="win-title-left">
+        <button type="button" class="color-dot-btn" title="点击设置此窗口专属颜色"
+          onpointerdown="event.stopPropagation()"
+          onclick="toggleColorPop(event, '${k}')"></button>
+        <span class="win-id-tag">${escHtml(aid)}</span>
+        <span class="pill p-idle" id="pill-${k}">${escHtml(a ? (a.cmd + ' · ' + (STATE_NAMES[a.state]||a.state)) : '连接中')}</span>
+        <span class="win-cwd" id="cwd-${k}" title="${escHtml(a?.cwd || '')}">${escHtml(a?.cwd || '')}</span>
+      </div>
+      <div class="color-popover" id="cpop-${k}" onpointerdown="event.stopPropagation()">${swatchesHtml}</div>
+      <div class="win-ctrls" onpointerdown="event.stopPropagation()">
+        <select class="kbtn" id="panesel-${k}" style="display:none;padding:1px 4px" onchange="changeWinPane('${escHtml(aid)}', this.value)"></select>
+        <select class="kbtn" style="padding:1px 4px" onchange="changeWinLines('${escHtml(aid)}', this.value)" title="回滚历史行数">
+          <option value="300" ${lines==300?'selected':''}>300行</option>
+          <option value="700" ${lines==700?'selected':''}>700行</option>
+          <option value="1500" ${lines==1500?'selected':''}>1500行</option>
+        </select>
+        <button type="button" class="wctl" title="磁吸左半屏" onclick="snapWindowHalf(event, '${escHtml(aid)}', 'left')">◧</button>
+        <button type="button" class="wctl" title="磁吸右半屏" onclick="snapWindowHalf(event, '${escHtml(aid)}', 'right')">◨</button>
+        <button type="button" class="wctl" title="最小化到顶部栏" onclick="toggleMinimize(event, '${escHtml(aid)}')">—</button>
+        <button type="button" class="wctl" title="最大化 / 还原" onclick="toggleMaximize(event, '${escHtml(aid)}')">□</button>
+        <button type="button" class="wctl wctl-close" title="关闭窗口 (不关闭后台 tmux)" onclick="closeWindow(event, '${escHtml(aid)}')">✕</button>
+      </div>
+    </div>
+
+    <div class="win-body">
+      <pre class="term-screen" id="scr-${k}" tabindex="0" onkeydown="onTermDirectKey(event, '${escHtml(aid)}')"></pre>
+      <span class="kbd-badge">⌨ 键盘直通已激活 (直接按键操控终端)</span>
+      <button type="button" class="scroll-jump" id="jmp-${k}" onclick="scrollWinBottom('${escHtml(aid)}', true)">↓ 回到底部</button>
+
+      <div class="key-bar">
+        <div class="key-group">
+          <button type="button" class="kbtn kbtn-warn" onclick="sendWinKey('${escHtml(aid)}', 'esc')" title="Esc: 中断生成 / 关闭面板">Esc</button>
+          <button type="button" class="kbtn kbtn-gold" onclick="triggerSendNow('${escHtml(aid)}')" title="agy Send Now (Alt+M / ⌥M): 无需等本轮结束，当前工具步完成后立即插队发送">⚡Send Now</button>
+          <button type="button" class="kbtn" onclick="sendSlashCmd('${escHtml(aid)}', '/model')" title="发送 /model 打开模型选择器，并激活键盘 ↑/↓/Enter 选择">🤖Model</button>
+          <button type="button" class="kbtn" onclick="sendSlashCmd('${escHtml(aid)}', '/usage')" title="发送 /usage 查看当前套餐配额与用量">📊Usage</button>
+          <button type="button" class="kbtn" onclick="sendWinKey('${escHtml(aid)}', 'stab')" title="Shift+Tab: 切换 default / auto / plan 模式">S+Tab模式</button>
+          <button type="button" class="kbtn" onclick="sendWinKey('${escHtml(aid)}', 'ctrlo')" title="Ctrl+O: 展开/折叠工具调用详情">^O展开</button>
+          <button type="button" class="kbtn kbtn-ok" onclick="sendWinKey('${escHtml(aid)}', 'y')" title="确认弹窗同意 (y)">y</button>
+          <button type="button" class="kbtn kbtn-warn" onclick="sendWinKey('${escHtml(aid)}', 'n')" title="确认弹窗拒绝 (n)">n</button>
+          <button type="button" class="kbtn" onclick="sendWinKey('${escHtml(aid)}', 'up')">↑</button>
+          <button type="button" class="kbtn" onclick="sendWinKey('${escHtml(aid)}', 'down')">↓</button>
+          <button type="button" class="kbtn" onclick="sendWinKey('${escHtml(aid)}', 'enter')">↵</button>
+          <select class="kbtn" onchange="runMoreKey('${escHtml(aid)}', this)" title="更多斜杠命令与终端快捷键">
+            <option value="">更多 ▾</option>
+            <optgroup label="常用命令">
+              <option value="cmd:/effort">/effort (推理思考强度)</option>
+              <option value="cmd:/context">/context (上下文窗口占用)</option>
+              <option value="cmd:/compact">/compact (压缩上下文)</option>
+              <option value="cmd:/diff">/diff (查看代码改动)</option>
+              <option value="cmd:/tasks">/tasks (后台任务列表)</option>
+              <option value="cmd:/resume">/resume (切换历史会话)</option>
+              <option value="cmd:/help">/help (命令帮助)</option>
+            </optgroup>
+            <optgroup label="终端快捷键">
+              <option value="tab">Tab (自动补全)</option>
+              <option value="esc2">Esc×2 (历史回退/Transcript)</option>
+              <option value="ctrlr">Ctrl+R (agy 审阅 Artifact)</option>
+              <option value="ctrlk">Ctrl+K (agy 批准子代理)</option>
+              <option value="altj">Alt+J (agy 跳到待审子代理)</option>
+              <option value="alts">Alt+S (agy Swarm 面板)</option>
+              <option value="shifta">Shift+A (批准全部 Artifact)</option>
+              <option value="pgup">PgUp (上翻页)</option>
+              <option value="pgdn">PgDn (下翻页)</option>
+              <option value="ctrll">Ctrl+L (重绘屏幕)</option>
+              <option value="ctrlc">Ctrl+C (强中断)</option>
+              <option value="qmark">? (快捷键面板)</option>
+            </optgroup>
+          </select>
+        </div>
+        <select class="kbtn" id="collab-${k}" onchange="insertCollab('${escHtml(aid)}', this)" style="max-width:122px">
+          <option value="">@ 跨Agent协作</option>
+        </select>
+      </div>
+
+      <div class="chat-dock">
+        <textarea class="chat-input" id="inp-${k}" rows="1"
+          placeholder="对话输入 (Enter 发送 · ⌥M/Alt+M 立即插队 Send Now · Shift+Enter 换行 · S+Tab 切模式)..."
+          onkeydown="onChatKey(event, '${escHtml(aid)}')"></textarea>
+        <div class="send-stack">
+          <select class="kbtn" id="mode-${k}" onchange="changeWinMode('${escHtml(aid)}', this.value)" style="padding:2px 5px">
+            <option value="direct" ${mode==='direct'?'selected':''}>⚡ 直发终端</option>
+            <option value="queue" ${mode==='queue'?'selected':''}>⏳ 空闲队列</option>
+          </select>
+          <div class="send-row">
+            <button type="button" class="btn btn-amber btn-sm" style="padding:4px 7px" title="Send Now (⌥M / Alt+M): 立即插队发送" onclick="triggerSendNow('${escHtml(aid)}')">⚡插队</button>
+            <button type="button" class="btn btn-primary btn-sm" style="padding:4px 10px" onclick="submitWinChat('${escHtml(aid)}', 'enter')">发送 ↵</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+
+  document.getElementById('canvas').appendChild(el);
+  refreshCollabDropdown(aid);
+
+  const scr = document.getElementById('scr-' + k);
+  scr.addEventListener('scroll', () => {
+    const dist = scr.scrollHeight - scr.scrollTop - scr.clientHeight;
+    STATE.pinnedBottom[aid] = dist < 32;
+    document.getElementById('jmp-' + k).style.display = STATE.pinnedBottom[aid] ? 'none' : 'block';
+  });
+
+  const tb = document.getElementById('tb-' + k);
+  tb.addEventListener('dblclick', e => toggleMaximize(e, aid));
+
+  // Titlebar Drag + Edge Snap
+  tb.addEventListener('pointerdown', e => {
+    if (e.button !== 0) return;
+    const w = STATE.windows[aid];
+    if (!w) return;
+    focusWindow(aid);
+
+    const cv = document.getElementById('canvas');
+    const ghost = document.getElementById('snapGhost');
+    let startX = e.clientX, startY = e.clientY;
+
+    if (w.maximized) {
+      w.maximized = false;
+      const ratio = Math.min(0.85, Math.max(0.15, (e.clientX - cv.getBoundingClientRect().left) / cv.clientWidth));
+      w.x = Math.max(0, (e.clientX - cv.getBoundingClientRect().left) - Math.round(w.w * ratio));
+      w.y = 4;
+      applyWindowGeometry(aid);
+    }
+
+    const origX = w.x, origY = w.y;
+    let snapTarget = null;
+    tb.setPointerCapture(e.pointerId);
+    document.body.classList.add('dragging-active');
+
+    const onMove = ev => {
+      const dx = ev.clientX - startX, dy = ev.clientY - startY;
+      const rect = cv.getBoundingClientRect();
+      w.x = Math.max(0, Math.min(origX + dx, Math.max(0, cv.clientWidth - 120)));
+      w.y = Math.max(0, Math.min(origY + dy, Math.max(0, cv.clientHeight - 42)));
+      el.style.left = Math.round(w.x) + 'px';
+      el.style.top = Math.round(w.y) + 'px';
+
+      const relX = ev.clientX - rect.left, relY = ev.clientY - rect.top;
+      if (relX <= 14) {
+        snapTarget = 'left';
+        Object.assign(ghost.style, { display: 'block', left: '4px', top: '4px', width: (cv.clientWidth/2 - 8)+'px', height: (cv.clientHeight - 8)+'px' });
+      } else if (relX >= cv.clientWidth - 14) {
+        snapTarget = 'right';
+        Object.assign(ghost.style, { display: 'block', left: (cv.clientWidth/2 + 4)+'px', top: '4px', width: (cv.clientWidth/2 - 8)+'px', height: (cv.clientHeight - 8)+'px' });
+      } else if (relY <= 8) {
+        snapTarget = 'max';
+        Object.assign(ghost.style, { display: 'block', left: '4px', top: '4px', width: (cv.clientWidth - 8)+'px', height: (cv.clientHeight - 8)+'px' });
+      } else {
+        snapTarget = null;
+        ghost.style.display = 'none';
+      }
+    };
+
+    const onUp = ev => {
+      tb.releasePointerCapture(ev.pointerId);
+      tb.removeEventListener('pointermove', onMove);
+      tb.removeEventListener('pointerup', onUp);
+      tb.removeEventListener('pointercancel', onUp);
+      document.body.classList.remove('dragging-active');
+      ghost.style.display = 'none';
+      if (snapTarget === 'left' || snapTarget === 'right') snapWindowHalf(null, aid, snapTarget);
+      else if (snapTarget === 'max') { w.maximized = true; applyWindowGeometry(aid); }
+      saveWindows();
+    };
+
+    tb.addEventListener('pointermove', onMove);
+    tb.addEventListener('pointerup', onUp);
+    tb.addEventListener('pointercancel', onUp);
+  });
+
+  // 8-Direction Resize
+  el.querySelectorAll('.rh').forEach(handle => {
+    handle.addEventListener('pointerdown', e => {
+      if (e.button !== 0) return;
+      e.stopPropagation();
+      const w = STATE.windows[aid];
+      if (!w || w.maximized) return;
+      focusWindow(aid);
+
+      const dir = handle.dataset.dir;
+      const startX = e.clientX, startY = e.clientY;
+      const origX = w.x, origY = w.y, origW = w.w, origH = w.h;
+      const minW = 330, minH = 240;
+
+      handle.setPointerCapture(e.pointerId);
+      document.body.classList.add('dragging-active');
+
+      const onMove = ev => {
+        const dx = ev.clientX - startX, dy = ev.clientY - startY;
+        if (dir.includes('e')) w.w = Math.max(minW, origW + dx);
+        if (dir.includes('s')) w.h = Math.max(minH, origH + dy);
+        if (dir.includes('w')) {
+          const nw = Math.max(minW, origW - dx);
+          w.x = Math.max(0, origX + (origW - nw));
+          w.w = nw;
+        }
+        if (dir.includes('n')) {
+          const nh = Math.max(minH, origH - dy);
+          w.y = Math.max(0, origY + (origH - nh));
+          w.h = nh;
+        }
+        applyWindowGeometry(aid);
+      };
+
+      const onUp = ev => {
+        handle.releasePointerCapture(ev.pointerId);
+        handle.removeEventListener('pointermove', onMove);
+        handle.removeEventListener('pointerup', onUp);
+        handle.removeEventListener('pointercancel', onUp);
+        document.body.classList.remove('dragging-active');
+        saveWindows();
+      };
+
+      handle.addEventListener('pointermove', onMove);
+      handle.addEventListener('pointerup', onUp);
+      handle.addEventListener('pointercancel', onUp);
+    });
+  });
+}
+
+function toggleColorPop(e, k) {
+  e.stopPropagation();
+  const pop = document.getElementById('cpop-' + k);
+  const wasOpen = pop.classList.contains('open');
+  document.querySelectorAll('.color-popover.open').forEach(x => x.classList.remove('open'));
+  if (!wasOpen) pop.classList.add('open');
+}
+document.addEventListener('click', () => {
+  document.querySelectorAll('.color-popover.open').forEach(x => x.classList.remove('open'));
+});
+
+function refreshCollabDropdown(aid) {
+  const sel = document.getElementById('collab-' + domKey(aid));
+  if (!sel) return;
+  const opts = ['<option value="">@ 跨Agent协作</option>'].concat(
+    STATE.agents.filter(x => x.agent_id !== aid).map(x => `<option value="${escHtml(x.agent_id)}">${escHtml(x.agent_id)} (${escHtml(x.cmd)})</option>`)
+  );
+  sel.innerHTML = opts.join('');
+}
+
+function scrollWinBottom(aid, force = false) {
+  const k = domKey(aid);
+  const scr = document.getElementById('scr-' + k);
+  if (!scr) return;
+  if (force || STATE.pinnedBottom[aid]) {
+    scr.scrollTop = scr.scrollHeight;
+    STATE.pinnedBottom[aid] = true;
+    const jmp = document.getElementById('jmp-' + k);
+    if (jmp) jmp.style.display = 'none';
+  }
+}
+
+function changeWinPane(aid, val) {
+  if (STATE.windows[aid]) { STATE.windows[aid].pane = val; saveWindows(); pullBatchTerminals(true); }
+}
+function changeWinLines(aid, val) {
+  if (STATE.windows[aid]) { STATE.windows[aid].lines = Number(val); saveWindows(); pullBatchTerminals(true); }
+}
+function changeWinMode(aid, val) {
+  if (STATE.windows[aid]) { STATE.windows[aid].mode = val; saveWindows(); }
+}
+
+function insertCollab(aid, sel) {
+  const target = sel.value;
+  sel.value = '';
+  if (!target) return;
+  const inp = document.getElementById('inp-' + domKey(aid));
+  if (!inp) return;
+  const prefix = inp.value ? inp.value.trimEnd() + '\n' : '';
+  inp.value = `${prefix}请用 msg send ${target} "..." 与 ${target} 沟通协作：`;
+  inp.focus();
+}
+
+/* --- Keyboard Shortcuts in Chat Box & Direct Terminal Viewport --- */
+function mapComboToKey(e) {
+  // Alt / Option combos (use e.code so macOS Option special chars like 'µ' still match KeyM!)
+  if (e.altKey && !e.metaKey && !e.ctrlKey) {
+    if (e.code === 'KeyM') return 'altm';
+    if (e.code === 'KeyJ') return 'altj';
+    if (e.code === 'KeyS') return 'alts';
+    if (e.code === 'KeyX') return 'altx';
+    if (e.code === 'BracketLeft') return 'altlbr';
+    if (e.code === 'BracketRight') return 'altrbr';
+  }
+  // Ctrl combos (keep Cmd/metaKey untouched for macOS browser copy/shortcuts)
+  if (e.ctrlKey && !e.metaKey && !e.altKey) {
+    if (e.code === 'KeyO') return 'ctrlo';
+    if (e.code === 'KeyR') return 'ctrlr';
+    if (e.code === 'KeyK') return 'ctrlk';
+    if (e.code === 'KeyL') return 'ctrll';
+    if (e.code === 'KeyG') return 'ctrlg';
+    if (e.code === 'KeyD') return 'ctrld';
+    if (e.code === 'Home') return 'chome';
+    if (e.code === 'End') return 'cend';
+  }
+  if (e.key === 'Tab' && e.shiftKey) return 'stab';
+  if (e.key === 'Escape') return 'esc';
+  return null;
+}
+
+function onChatKey(e, aid) {
+  if (e.isComposing || e.keyCode === 229) return;
+
+  // Alt+M / Option+M inside chat box -> Send Now!
+  if (e.altKey && !e.metaKey && !e.ctrlKey && e.code === 'KeyM') {
+    e.preventDefault();
+    triggerSendNow(aid);
+    return;
+  }
+  // Forward TUI hotkeys (Shift+Tab, Esc, Ctrl+O, Ctrl+R, Ctrl+K, Alt+J, Alt+S) even while cursor is in input box!
+  const mapped = mapComboToKey(e);
+  if (mapped) {
+    e.preventDefault();
+    sendWinKey(aid, mapped);
+    return;
+  }
+  // Ctrl+C when input box has no highlighted text -> send interrupt to terminal
+  if (e.ctrlKey && !e.metaKey && e.code === 'KeyC') {
+    const inp = e.target;
+    if (inp.selectionStart === inp.selectionEnd) {
+      e.preventDefault();
+      sendWinKey(aid, 'ctrlc');
+      return;
+    }
+  }
+  if (e.key === 'Enter' && !e.shiftKey && !e.altKey) {
+    e.preventDefault();
+    submitWinChat(aid, 'enter');
+  }
+}
+
+function onTermDirectKey(e, aid) {
+  // Never hijack Cmd+C / Cmd+R / Cmd+V on macOS
+  if (e.metaKey) return;
+  // If user selected text and presses Ctrl+C on Windows/Linux, allow normal clipboard copy
+  if (e.ctrlKey && e.code === 'KeyC' && window.getSelection() && !window.getSelection().isCollapsed) {
+    return;
+  }
+
+  const mapped = mapComboToKey(e);
+  if (mapped) {
+    e.preventDefault();
+    sendWinKey(aid, mapped);
+    return;
+  }
+  if (e.ctrlKey && e.code === 'KeyC') { e.preventDefault(); sendWinKey(aid, 'ctrlc'); return; }
+
+  const navMap = {
+    ArrowUp: e.shiftKey ? 'sup' : 'up',
+    ArrowDown: e.shiftKey ? 'sdown' : 'down',
+    ArrowLeft: 'left',
+    ArrowRight: 'right',
+    PageUp: 'pgup',
+    PageDown: 'pgdn',
+    Enter: 'enter',
+    Tab: 'tab',
+    Backspace: 'bs',
+    ' ': 'space',
+    '?': 'qmark',
+    '/': 'slash',
+    y: 'y',
+    n: 'n',
+    A: 'shifta',
+  };
+  if (navMap[e.key]) {
+    e.preventDefault();
+    sendWinKey(aid, navMap[e.key]);
+    return;
+  }
+  if (/^[1-9]$/.test(e.key)) {
+    e.preventDefault();
+    sendWinKey(aid, e.key);
+  }
+}
+
+async function triggerSendNow(aid) {
+  const inp = document.getElementById('inp-' + domKey(aid));
+  if (inp && inp.value.trim()) {
+    await submitWinChat(aid, 'altm');
+  } else {
+    await sendWinKey(aid, 'altm');
+  }
+}
+
+async function sendSlashCmd(aid, cmdStr) {
+  const w = STATE.windows[aid] || {};
+  const a = getAgent(aid);
+  const pane = w.pane || a?.pane_target || (aid.split('@')[0] + ':0.0');
+  await api('/api/term/send', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ agent: aid, pane: pane, text: cmdStr, enter: true, submit_key: 'enter' })
+  });
+  // Focus terminal screen so user can immediately navigate interactive picker (/model, /resume, etc.) with arrow keys!
+  const scr = document.getElementById('scr-' + domKey(aid));
+  if (scr) scr.focus();
+  setTimeout(() => pullBatchTerminals(true), 220);
+  setTimeout(() => pullBatchTerminals(true), 800);
+}
+
+async function runMoreKey(aid, sel) {
+  const val = sel.value;
+  sel.value = '';
+  if (!val) return;
+  if (val.startsWith('cmd:')) {
+    await sendSlashCmd(aid, val.slice(4));
+  } else if (val === 'esc2') {
+    await sendWinKey(aid, 'esc');
+    setTimeout(() => sendWinKey(aid, 'esc'), 120);
+  } else {
+    await sendWinKey(aid, val);
+  }
+}
+
+/* --- Batch Terminal Capture --- */
+function isSelectingInside(el) {
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || !sel.anchorNode) return false;
+  return el.contains(sel.anchorNode) || (sel.focusNode && el.contains(sel.focusNode));
+}
+
+async function pullBatchTerminals(forceScroll = false) {
+  if (STATE.pollBusy && !forceScroll) return;
+  const visibleIds = Object.keys(STATE.windows).filter(aid => !STATE.windows[aid].minimized);
+  if (!visibleIds.length) return;
+
+  const items = visibleIds.map(aid => {
+    const w = STATE.windows[aid];
+    const a = getAgent(aid);
+    return {
+      agent: aid,
+      pane: w.pane || a?.pane_target || (aid.split('@')[0] + ':0.0'),
+      lines: w.lines || 300,
+      ansi: true
+    };
+  });
+
+  STATE.pollBusy = true;
+  try {
+    const res = await api('/api/term/batch_capture', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ items })
+    });
+    if (!res.ok || !res.results) return;
+
+    for (const aid of visibleIds) {
+      const r = res.results[aid];
+      if (!r || !r.ok) continue;
+      const k = domKey(aid);
+      const scr = document.getElementById('scr-' + k);
+      if (!scr) continue;
+
+      const pill = document.getElementById('pill-' + k);
+      if (pill) {
+        pill.textContent = `${r.cmd} · ${STATE_NAMES[r.state] || r.state}`;
+        pill.className = `pill p-${r.state === 'busy' ? 'busy' : 'idle'}`;
+      }
+      const cwdEl = document.getElementById('cwd-' + k);
+      if (cwdEl && r.cwd) { cwdEl.textContent = r.cwd; cwdEl.title = r.cwd; }
+
+      const psel = document.getElementById('panesel-' + k);
+      if (psel && r.panes) {
+        if (r.panes.length > 1) {
+          psel.style.display = 'inline-block';
+          const curP = STATE.windows[aid]?.pane || r.pane_target;
+          const htmlOpts = r.panes.map(p => `<option value="${escHtml(p.pane_target)}" ${p.pane_target===curP?'selected':''}>${escHtml(p.pane_target)}</option>`).join('');
+          if (psel.dataset.sig !== htmlOpts) { psel.innerHTML = htmlOpts; psel.dataset.sig = htmlOpts; }
+        } else {
+          psel.style.display = 'none';
+        }
+      }
+
+      if (!forceScroll && isSelectingInside(scr)) continue;
+
+      if (STATE.lastContent[aid] !== r.content) {
+        STATE.lastContent[aid] = r.content;
+        const wasPinned = STATE.pinnedBottom[aid] || forceScroll;
+        scr.innerHTML = ansiToHtml(r.content);
+        if (wasPinned) scrollWinBottom(aid, true);
+      } else if (forceScroll) {
+        scrollWinBottom(aid, true);
+      }
+    }
+  } catch (err) {
+  } finally {
+    STATE.pollBusy = false;
+  }
+}
+
+function restartTermPoll() {
+  if (STATE.termTimer) clearInterval(STATE.termTimer);
+  const ms = Number(document.getElementById('pollIntervalSel').value);
+  if (ms > 0) STATE.termTimer = setInterval(() => pullBatchTerminals(false), ms);
+}
+
+async function submitWinChat(aid, submitKey = 'enter') {
+  const k = domKey(aid);
+  const inp = document.getElementById('inp-' + k);
+  if (!inp) return;
+  const text = inp.value;
+  if (!text.trim()) return;
+
+  const w = STATE.windows[aid] || {};
+  const a = getAgent(aid);
+  const pane = w.pane || a?.pane_target || (aid.split('@')[0] + ':0.0');
+  const mode = (submitKey === 'altm') ? 'direct' : (w.mode || 'direct');
+
+  inp.value = '';
+
+  if (mode === 'queue') {
+    const res = await api('/api/messages', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ sender: 'web@workbench', recipient: aid, kind: 'dm', priority: 'normal', body: text })
+    });
+    if (!res.ok) { inp.value = text; alert(res.error || '入队失败'); return; }
+    refreshMeta();
+  } else {
+    const res = await api('/api/term/send', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ agent: aid, pane: pane, text: text, enter: true, submit_key: submitKey })
+    });
+    if (!res.ok) { inp.value = text; alert(res.error || '发送失败'); return; }
+    STATE.pinnedBottom[aid] = true;
+    setTimeout(() => pullBatchTerminals(true), 180);
+    setTimeout(() => pullBatchTerminals(true), 700);
+  }
+}
+
+async function sendWinKey(aid, keyName) {
+  const w = STATE.windows[aid] || {};
+  const a = getAgent(aid);
+  const pane = w.pane || a?.pane_target || (aid.split('@')[0] + ':0.0');
+  await api('/api/term/key', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ agent: aid, pane: pane, key: keyName })
+  });
+  setTimeout(() => pullBatchTerminals(false), 160);
+  setTimeout(() => pullBatchTerminals(false), 550);
+}
+
+/* --- Dynamic Multi-Node Sidebar, Taskbar & Message Board --- */
+function toggleSidebar() {
+  STATE.sidebarCollapsed = !STATE.sidebarCollapsed;
+  document.getElementById('sidebar').classList.toggle('collapsed', STATE.sidebarCollapsed);
+  saveWindows();
+}
+
+function switchDrawer(tab) {
+  if (STATE.drawerOpen && STATE.drawerTab === tab) {
+    STATE.drawerOpen = false;
+  } else {
+    STATE.drawerOpen = true;
+    STATE.drawerTab = tab;
+  }
+  applyDrawerUI();
+  saveWindows();
+  if (STATE.drawerOpen && STATE.drawerTab === 'relay') {
+    loadRelay(STATE.relayPath);
+  }
+}
+
+function applyDrawerUI() {
+  document.getElementById('boardDrawer').classList.toggle('hidden', !STATE.drawerOpen);
+  document.getElementById('btnDrawer').classList.toggle('active', STATE.drawerOpen && STATE.drawerTab === 'board');
+  document.getElementById('btnRelay').classList.toggle('active', STATE.drawerOpen && STATE.drawerTab === 'relay');
+  document.getElementById('paneBoard').style.display = (STATE.drawerTab === 'board') ? 'flex' : 'none';
+  document.getElementById('paneRelay').style.display = (STATE.drawerTab === 'relay') ? 'flex' : 'none';
+}
+
+/* --- File Relay Browser & Downloader --- */
+function fmtBytes(n) {
+  if (!n || n <= 0) return '-';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let i = 0, val = n;
+  while (val >= 1024 && i < units.length - 1) { val /= 1024; i++; }
+  return `${val.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+}
+
+function fmtIsoDate(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return iso.slice(0, 16);
+  const p = n => String(n).padStart(2, '0');
+  return `${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function isPreviewable(name) {
+  return /\.(png|jpe?g|gif|webp|svg|pdf|md|txt|json|log|csv|html?)$/i.test(name);
+}
+
+async function loadRelay(subpath = '', forceRefresh = false) {
+  STATE.relayPath = subpath;
+  const feed = document.getElementById('relayFeed');
+  feed.innerHTML = `<div style="color:var(--muted);text-align:center;padding:24px;font-size:12px">${forceRefresh ? '正在从远端同步最新列表...' : '正在读取中转区列表...'}</div>`;
+  try {
+    const res = await api(`/api/relay/list?path=${encodeURIComponent(subpath)}${forceRefresh ? '&refresh=1' : ''}`);
+    if (!res.ok) {
+      feed.innerHTML = `<div style="color:var(--danger);padding:16px;font-size:12px">读取失败: ${escHtml(res.error || '')}</div>`;
+      return;
+    }
+    if (!res.enabled) {
+      feed.innerHTML = `<div style="color:var(--muted);padding:20px;font-size:12px;text-align:center">当前 Hub 未配置 relay 中转区（可在 config.json 中添加 relay 字段启用 rclone 或本地目录）。</div>`;
+      return;
+    }
+    document.getElementById('relayTitle').textContent = '📁 ' + (res.title || '文件中转区');
+    STATE.relayItems = res.items || [];
+    renderRelayCrumb();
+    renderRelay();
+  } catch (e) {
+    feed.innerHTML = `<div style="color:var(--danger);padding:16px;font-size:12px">连接失败</div>`;
+  }
+}
+
+function renderRelayCrumb() {
+  const el = document.getElementById('relayCrumb');
+  const parts = STATE.relayPath ? STATE.relayPath.split('/') : [];
+  let html = `<a href="#" onclick="loadRelay('');return false" style="color:var(--acc);text-decoration:none;font-weight:600">根目录</a>`;
+  let acc = '';
+  for (const seg of parts) {
+    acc = acc ? `${acc}/${seg}` : seg;
+    const target = acc;
+    html += ` <span>/</span> <a href="#" onclick="loadRelay('${escHtml(target)}');return false" style="color:var(--fg);text-decoration:none">${escHtml(seg)}</a>`;
+  }
+  el.innerHTML = html;
+}
+
+function renderRelay() {
+  const q = (document.getElementById('relaySearch').value || '').trim().toLowerCase();
+  const list = STATE.relayItems.filter(it => !q || it.name.toLowerCase().includes(q));
+  const feed = document.getElementById('relayFeed');
+  if (!list.length) {
+    feed.innerHTML = `<div style="color:var(--muted);text-align:center;padding:24px;font-size:12px">此目录下暂无文件</div>`;
+    return;
+  }
+  feed.innerHTML = list.map(it => {
+    const encPath = encodeURIComponent(it.path);
+    if (it.is_dir) {
+      return `
+        <div class="mcard" style="padding:8px 10px">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+            <a href="#" onclick="loadRelay('${escHtml(it.path)}');return false"
+               style="color:#93c5fd;text-decoration:none;font-weight:600;word-break:break-all;flex:1">
+              📂 ${escHtml(it.name)}/
+            </a>
+            <a class="btn btn-sm" href="/api/relay/download_zip?path=${encPath}" title="打包整个文件夹为 .zip 下载">📦 打包下载</a>
+          </div>
+          <div style="color:var(--muted);font-size:11px;margin-top:4px">文件夹 · ${fmtIsoDate(it.mod_time)}</div>
+        </div>
+      `;
+    }
+    const prevBtn = isPreviewable(it.name)
+      ? `<a class="btn btn-sm" href="/api/relay/download?path=${encPath}&inline=1" target="_blank" rel="noopener">👁 预览</a>`
+      : '';
+    return `
+      <div class="mcard" style="padding:8px 10px">
+        <div style="font-weight:600;word-break:break-all;font-size:12px;margin-bottom:5px">📄 ${escHtml(it.name)}</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+          <span style="color:var(--muted);font-size:11px">${fmtBytes(it.size)} · ${fmtIsoDate(it.mod_time)}</span>
+          <div style="display:flex;gap:4px">
+            ${prevBtn}
+            <a class="btn btn-primary btn-sm" href="/api/relay/download?path=${encPath}" download>⬇ 下载</a>
+          </div>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+async function uploadRelayFiles(inputEl) {
+  const files = [...(inputEl.files || [])];
+  inputEl.value = '';
+  if (!files.length) return;
+  const titleEl = document.getElementById('relayTitle');
+  const origTitle = titleEl.textContent;
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i];
+    titleEl.textContent = `⏳ 正在上传 (${i+1}/${files.length}): ${f.name}`;
+    try {
+      const url = `/api/relay/upload?dir=${encodeURIComponent(STATE.relayPath)}&name=${encodeURIComponent(f.name)}`;
+      const r = await fetch(url, { method: 'POST', body: f });
+      const res = await r.json();
+      if (!res.ok) alert(`上传 ${f.name} 失败: ${res.error}`);
+    } catch (e) {
+      alert(`上传 ${f.name} 出错`);
+    }
+  }
+  titleEl.textContent = origTitle;
+  loadRelay(STATE.relayPath, true);
+}
+
+function renderSidebar() {
+  const q = (document.getElementById('sessFilter').value || '').trim().toLowerCase();
+  const sbBox = document.getElementById('sidebarNodes');
+
+  // Merge known nodes + any node present in live agents
+  const nodeMap = new Map();
+  for (const n of STATE.nodes) nodeMap.set(n.node, n.label || n.node);
+  for (const a of STATE.agents) if (!nodeMap.has(a.node)) nodeMap.set(a.node, a.node);
+
+  let html = '';
+  for (const [node, label] of nodeMap.entries()) {
+    const allNode = STATE.agents.filter(a => a.node === node);
+    const list = allNode.filter(a => !q || `${a.session} ${a.node} ${label} ${a.cmd} ${a.state}`.toLowerCase().includes(q));
+    const rowsHtml = list.length ? list.map(a => {
+      const w = STATE.windows[a.agent_id];
+      const isOpen = !!w && !w.minimized;
+      const isFocused = STATE.focusedId === a.agent_id && isOpen;
+      const pendCnt = STATE.messages.filter(m => m.recipient === a.agent_id && m.status === 'pending').length;
+      const col = getAgentColor(a.agent_id);
+      return `
+        <div class="sess-row ${isFocused ? 'is-focused' : (isOpen ? 'is-open' : '')}"
+             style="--item-color:${col}"
+             onclick="openWindow('${escHtml(a.agent_id)}')">
+          <div class="sess-left">
+            <span class="st-dot dot-${escHtml(a.state)}" title="${escHtml(STATE_NAMES[a.state] || a.state)}"></span>
+            <span class="sess-name">${escHtml(a.session)}</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:4px">
+            ${pendCnt ? `<span class="pill p-pending">${pendCnt}</span>` : ''}
+            <span class="cmd-chip">${escHtml(a.cmd)}</span>
+          </div>
+        </div>
+      `;
+    }).join('') : `<div style="color:var(--muted);font-size:11.5px;padding:3px 8px">${allNode.length ? '无匹配会话' : '暂无活跃 tmux 会话'}</div>`;
+
+    html += `
+      <div class="node-group">
+        <div class="node-title">
+          <span>${escHtml(label)}</span>
+          <span class="node-badge">${escHtml(node)} · ${allNode.length}</span>
+        </div>
+        <div>${rowsHtml}</div>
+      </div>
+    `;
+  }
+  sbBox.innerHTML = html || `<div style="color:var(--muted);padding:12px">等待节点连接...</div>`;
+
+  // Sync New Session node dropdown
+  const newNodeSel = document.getElementById('newNode');
+  const curN = newNodeSel.value;
+  newNodeSel.innerHTML = [...nodeMap.entries()].map(([n, lbl]) =>
+    `<option value="${escHtml(n)}">${escHtml(lbl)} (${escHtml(n)})</option>`
+  ).join('');
+  if (curN && nodeMap.has(curN)) newNodeSel.value = curN;
+
+  // Sync quickTarget dropdown
+  const qSel = document.getElementById('quickTarget');
+  const curVal = qSel.value;
+  qSel.innerHTML = ['<option value="#board">#board (公共公告 · 不敲回车)</option>'].concat(
+    STATE.agents.map(a => `<option value="${escHtml(a.agent_id)}">排队投递 → ${escHtml(a.agent_id)} (${escHtml(STATE_NAMES[a.state]||a.state)})</option>`)
+  ).join('');
+  if (curVal) qSel.value = curVal;
+
+  Object.keys(STATE.windows).forEach(refreshCollabDropdown);
+}
+
+function renderTaskbar() {
+  const bar = document.getElementById('taskbar');
+  const ids = Object.keys(STATE.windows);
+  bar.innerHTML = ids.map(aid => {
+    const w = STATE.windows[aid];
+    const a = getAgent(aid);
+    const st = a ? a.state : 'non_agent';
+    const focused = (STATE.focusedId === aid && !w.minimized);
+    const col = getAgentColor(aid);
+    return `
+      <div class="task-chip ${focused ? 'focused' : ''} ${w.minimized ? 'minimized' : ''}"
+           style="--chip-color:${col}"
+           onclick="${focused ? `toggleMinimize(event,'${escHtml(aid)}')` : `focusWindow('${escHtml(aid)}')`}"
+           title="${w.minimized ? '点击还原窗口' : (focused ? '点击最小化' : '点击置顶激活')}">
+        <span class="st-dot dot-${escHtml(st)}"></span>
+        <span>${escHtml(aid)}</span>
+        <span class="x" onclick="closeWindow(event, '${escHtml(aid)}')">×</span>
+      </div>
+    `;
+  }).join('');
+}
+
+function fmtTime(ts) {
+  if (!ts) return '';
+  const d = new Date(ts * 1000);
+  const p = n => String(n).padStart(2, '0');
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+function renderBoard() {
+  const f = document.getElementById('boardFilter').value;
+  const list = STATE.messages.filter(m => {
+    if (f === 'focused' && STATE.focusedId) return m.sender === STATE.focusedId || m.recipient === STATE.focusedId;
+    if (f === 'queue') return ['pending', 'throttled'].includes(m.status);
+    if (f === 'board') return m.recipient === '#board';
+    return true;
+  });
+
+  const pendTotal = STATE.messages.filter(m => m.status === 'pending').length;
+  document.getElementById('pendingBadge').textContent = pendTotal ? `(${pendTotal})` : '';
+
+  const box = document.getElementById('boardFeed');
+  if (!list.length) {
+    box.innerHTML = `<div style="color:var(--muted);text-align:center;padding:24px;font-size:12px">暂无匹配留言</div>`;
+    return;
+  }
+  box.innerHTML = list.map(m => {
+    const canCancel = ['pending', 'throttled'].includes(m.status);
+    const canAck = !['acked', 'cancelled'].includes(m.status);
+    const sCol = m.sender.includes('@') ? getAgentColor(m.sender) : '#38bdf8';
+    const rCol = m.recipient.includes('@') ? getAgentColor(m.recipient) : '#34d399';
+    return `
+      <div class="mcard">
+        <div class="mcard-top">
+          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+            <strong style="color:var(--muted)">#${m.id}</strong>
+            <a href="#" onclick="if('${escHtml(m.sender)}'.includes('@')&&!'${escHtml(m.sender)}'.startsWith('web@'))openWindow('${escHtml(m.sender)}');return false" style="color:${sCol};text-decoration:none;font-weight:600">${escHtml(m.sender)}</a>
+            <span style="color:var(--muted)">→</span>
+            <a href="#" onclick="if('${escHtml(m.recipient)}'.includes('@'))openWindow('${escHtml(m.recipient)}');return false" style="color:${rCol};text-decoration:none;font-weight:600">${escHtml(m.recipient)}</a>
+          </div>
+          <div style="display:flex;align-items:center;gap:5px">
+            <span class="pill p-${escHtml(m.status)}">${escHtml(STATE_NAMES[m.status] || m.status)}</span>
+            <span style="color:var(--muted);font-size:10.5px">${fmtTime(m.created_at)}</span>
+          </div>
+        </div>
+        <div class="mcard-body">${escHtml(m.body)}</div>
+        ${m.defer_reason ? `<div style="color:#fcd34d;font-size:11px;margin-top:5px">⏳ ${escHtml(m.defer_reason)}</div>` : ''}
+        ${m.ack_note ? `<div style="color:var(--muted);font-size:11px;margin-top:4px">✓ ${escHtml(m.ack_note)}</div>` : ''}
+        <div style="display:flex;justify-content:flex-end;gap:5px;margin-top:6px">
+          ${canCancel ? `<button class="btn btn-sm" style="color:#fca5a5" onclick="boardAction(${m.id},'cancel')">取消投递</button>` : ''}
+          ${canAck ? `<button class="btn btn-sm" onclick="boardAction(${m.id},'ack')">结单</button>` : ''}
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+async function boardAction(id, act) {
+  await api(`/api/messages/${id}/${act}`, {
+    method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({note: '工作台人工操作'})
+  });
+  refreshMeta();
+}
+
+async function postBoardQuick(e) {
+  e.preventDefault();
+  const target = document.getElementById('quickTarget').value;
+  const body = document.getElementById('quickBody').value;
+  const res = await api('/api/messages', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      sender: 'web@workbench',
+      recipient: target,
+      kind: target === '#board' ? 'broadcast' : 'dm',
+      body: body
+    })
+  });
+  if (!res.ok) { alert(res.error || '发送失败'); return; }
+  document.getElementById('quickBody').value = '';
+  refreshMeta();
+}
+
+/* --- New tmux Session Modal --- */
+function openNewModal() { document.getElementById('newModal').classList.add('open'); document.getElementById('newSessName').focus(); }
+function closeNewModal() { document.getElementById('newModal').classList.remove('open'); }
+
+async function createNewSession(e) {
+  e.preventDefault();
+  const btn = document.getElementById('btnCreateSess');
+  btn.disabled = true; btn.textContent = '正在创建...';
+  try {
+    const payload = {
+      node: document.getElementById('newNode').value,
+      session: document.getElementById('newSessName').value.trim(),
+      agent_type: document.getElementById('newAgentType').value,
+      cwd: document.getElementById('newCwd').value.trim() || '~'
+    };
+    const res = await api('/api/term/new_session', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)
+    });
+    if (!res.ok) { alert(res.error || '创建失败'); return; }
+    document.getElementById('newSessName').value = '';
+    closeNewModal();
+    await refreshMeta();
+    openWindow(res.agent_id);
+  } finally {
+    btn.disabled = false; btn.textContent = '立即创建并弹出窗口';
+  }
+}
+
+/* --- Metadata Loop & Boot --- */
+async function refreshMeta() {
+  try {
+    const [ag, ms] = await Promise.all([api('/api/agents'), api('/api/messages?limit=100')]);
+    const isFirstLoad = STATE.agents.length === 0;
+    STATE.nodes = ag.nodes || [];
+    STATE.agents = ag.agents || [];
+    STATE.messages = ms.messages || [];
+
+    // Sync server-persisted colors
+    for (const a of STATE.agents) {
+      if (a.color && !STATE.colors[a.agent_id]) {
+        STATE.colors[a.agent_id] = a.color;
+        const el = document.getElementById('win-' + domKey(a.agent_id));
+        if (el) el.style.setProperty('--win-color', a.color);
+      }
+    }
+
+    document.getElementById('liveDot').style.background = 'var(--ok)';
+
+    if (isFirstLoad && Object.keys(STATE.windows).length === 0 && STATE.agents.length > 0) {
+      const seenNodes = new Set();
+      for (const a of STATE.agents) {
+        if (!seenNodes.has(a.node) && seenNodes.size < 2) {
+          seenNodes.add(a.node);
+          openWindow(a.agent_id);
+        }
+      }
+      tileWindows();
+    }
+
+    renderSidebar();
+    renderTaskbar();
+    renderBoard();
+  } catch (err) {
+    document.getElementById('liveDot').style.background = 'var(--danger)';
+  }
+}
+
+function boot() {
+  document.getElementById('sidebar').classList.toggle('collapsed', STATE.sidebarCollapsed);
+  applyDrawerUI();
+  if (STATE.drawerOpen && STATE.drawerTab === 'relay') loadRelay('');
+
+  for (const aid of Object.keys(STATE.windows)) {
+    ensureWindowDOM(aid);
+    applyWindowGeometry(aid);
+  }
+  updateFocusStyles();
+  updateCanvasHint();
+  renderTaskbar();
+
+  refreshMeta().then(() => {
+    Object.keys(STATE.windows).forEach(refreshCollabDropdown);
+    pullBatchTerminals(true);
+  });
+  setInterval(refreshMeta, 3500);
+  restartTermPoll();
+}
+
+boot();
+</script>
+</body>
+</html>
+"""
+
+
+def make_handler(store: BoardStore, relay: RelayManager, expected_token: str, trust_tailscale: bool = True):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def _check_auth(self, parsed) -> tuple[bool, bool]:
+            if trust_tailscale:
+                try:
+                    peer_ip = ipaddress.ip_address(self.client_address[0])
+                    if peer_ip in TAILSCALE_NET or peer_ip in LOOPBACK_NET:
+                        return True, False
+                except ValueError:
+                    pass
+            auth = self.headers.get("Authorization", "")
+            if auth.startswith("Bearer "):
+                tok = auth[7:].strip()
+                if hmac.compare_digest(tok, expected_token):
+                    return True, False
+            qs = parse_qs(parsed.query)
+            if "token" in qs and hmac.compare_digest(qs["token"][0], expected_token):
+                return True, True
+            raw_cookie = self.headers.get("Cookie", "")
+            if raw_cookie:
+                c = SimpleCookie()
+                c.load(raw_cookie)
+                if "ab_token" in c and hmac.compare_digest(c["ab_token"].value, expected_token):
+                    return True, False
+            return False, False
+
+        def _send_bytes(self, code: int, content_type: str, raw: bytes, set_cookie: bool = False):
+            use_gzip = len(raw) > 1024 and "gzip" in self.headers.get("Accept-Encoding", "")
+            if use_gzip:
+                raw = gzip.compress(raw, compresslevel=5)
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            if use_gzip:
+                self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(raw)))
+            if set_cookie:
+                self.send_header(
+                    "Set-Cookie",
+                    f"ab_token={expected_token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000",
+                )
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _send_json(self, code: int, obj: dict, set_cookie: bool = False):
+            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self._send_bytes(code, "application/json; charset=utf-8", raw, set_cookie)
+
+        def _read_json(self) -> dict:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            return json.loads(raw.decode("utf-8"))
+
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            if parsed.path == "/healthz":
+                return self._send_json(200, {"ok": True, "ts": time.time()})
+
+            authed, set_cookie = self._check_auth(parsed)
+            if not authed:
+                return self._send_json(401, {"ok": False, "error": "unauthorized (append ?token=...)"})
+
+            qs = parse_qs(parsed.query)
+            path = parsed.path
+
+            try:
+                if path == "/":
+                    return self._send_bytes(200, "text/html; charset=utf-8", WEB_HTML.encode("utf-8"), set_cookie)
+
+                if path == "/api/agents":
+                    stale = qs.get("include_stale", ["0"])[0] == "1"
+                    return self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "nodes": store.list_nodes(),
+                            "agents": store.list_agents(stale),
+                        },
+                        set_cookie,
+                    )
+
+                if path == "/api/relay/list":
+                    sub = qs.get("path", [""])[0]
+                    force = qs.get("refresh", ["0"])[0] == "1"
+                    return self._send_json(200, relay.list_dir(sub, force_refresh=force), set_cookie)
+
+                if path == "/api/relay/download":
+                    sub = qs.get("path", [""])[0]
+                    inline = qs.get("inline", ["0"])[0] == "1"
+                    filename, mime, stream, cleanup = relay.open_download_stream(sub)
+                    disp_type = "inline" if inline else "attachment"
+                    enc_fn = urllib.parse.quote(filename)
+                    self.send_response(200)
+                    self.send_header("Content-Type", mime)
+                    self.send_header(
+                        "Content-Disposition",
+                        f"{disp_type}; filename*=UTF-8''{enc_fn}",
+                    )
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.close_connection = True
+                    try:
+                        while True:
+                            chunk = stream.read(65536)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                    finally:
+                        try:
+                            cleanup()
+                        except Exception:
+                            pass
+                    return
+
+                if path == "/api/relay/download_zip":
+                    sub = qs.get("path", [""])[0]
+                    zip_fn, zip_path = relay.create_folder_zip(sub)
+                    tmp_parent = os.path.dirname(zip_path)
+                    enc_fn = urllib.parse.quote(zip_fn)
+                    st = os.stat(zip_path)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/zip")
+                    self.send_header("Content-Length", str(st.st_size))
+                    self.send_header(
+                        "Content-Disposition",
+                        f"attachment; filename*=UTF-8''{enc_fn}",
+                    )
+                    self.end_headers()
+                    try:
+                        with open(zip_path, "rb") as zf:
+                            while True:
+                                chunk = zf.read(65536)
+                                if not chunk:
+                                    break
+                                self.wfile.write(chunk)
+                    finally:
+                        shutil.rmtree(tmp_parent, ignore_errors=True)
+                    return
+
+                if path == "/api/term/capture":
+                    agent_raw = qs.get("agent", [""])[0]
+                    _, node, sess = store.resolve_target(agent_raw)
+                    pane = qs.get("pane", [""])[0] or sess
+                    lines = int(qs.get("lines", ["300"])[0])
+                    ansi = qs.get("ansi", ["1"])[0]
+                    rpc_base = store.get_node_rpc(node)
+                    code, resp = call_node_rpc(
+                        rpc_base,
+                        expected_token,
+                        "GET",
+                        f"/rpc/capture?target={urllib.parse.quote(pane)}&lines={lines}&ansi={urllib.parse.quote(ansi)}",
+                    )
+                    return self._send_json(code, resp, set_cookie)
+
+                if path == "/api/poll":
+                    node = qs.get("node", [""])[0]
+                    wait_s = float(qs.get("wait", ["25"])[0])
+                    ver = int(qs.get("version", ["0"])[0])
+                    res = store.poll_pending(node, wait_s, ver)
+                    res["ok"] = True
+                    return self._send_json(200, res, set_cookie)
+
+                if path == "/api/messages":
+                    agent = qs.get("agent", [""])[0]
+                    status = qs.get("status", [""])[0]
+                    limit = int(qs.get("limit", ["80"])[0])
+                    inc_b = qs.get("include_broadcast", ["1"])[0] != "0"
+                    msgs = store.list_messages(agent, status, limit, inc_b)
+                    return self._send_json(200, {"ok": True, "messages": msgs}, set_cookie)
+
+                if path.startswith("/api/messages/"):
+                    msg_id = int(path.rsplit("/", 1)[1])
+                    return self._send_json(
+                        200, {"ok": True, "message": store.get_message(msg_id)}, set_cookie
+                    )
+
+                return self._send_json(404, {"ok": False, "error": "not found"})
+            except KeyError as e:
+                return self._send_json(404, {"ok": False, "error": str(e)})
+            except Exception as e:
+                return self._send_json(400, {"ok": False, "error": str(e)})
+
+        def do_POST(self):
+            parsed = urlparse(self.path)
+            authed, set_cookie = self._check_auth(parsed)
+            if not authed:
+                return self._send_json(401, {"ok": False, "error": "unauthorized"})
+
+            path = parsed.path
+            qs = parse_qs(parsed.query)
+            try:
+                if path == "/api/relay/upload":
+                    rel_dir = qs.get("dir", [""])[0]
+                    name = qs.get("name", [""])[0]
+                    length = int(self.headers.get("Content-Length", "0"))
+                    res = relay.save_upload(rel_dir, name, self.rfile, length)
+                    return self._send_json(200, res, set_cookie)
+
+                body = self._read_json()
+                if path == "/api/heartbeat":
+                    store.update_heartbeat(
+                        body["node"],
+                        body.get("panes", []),
+                        rpc_url=str(body.get("rpc_url", "")),
+                        node_label=str(body.get("node_label", "")),
+                    )
+                    return self._send_json(200, {"ok": True}, set_cookie)
+
+                if path == "/api/agents/color":
+                    store.set_agent_color(
+                        str(body.get("agent_id", "")),
+                        str(body.get("color", "")),
+                    )
+                    return self._send_json(200, {"ok": True}, set_cookie)
+
+                if path == "/api/term/batch_capture":
+                    req_items = body.get("items", [])
+                    by_node: dict[str, list[dict]] = {}
+                    for it in req_items[:24]:
+                        aid = str(it.get("agent", ""))
+                        if not aid:
+                            continue
+                        try:
+                            _, node, sess = store.resolve_target(aid)
+                        except Exception:
+                            continue
+                        by_node.setdefault(node, []).append(
+                            {
+                                "key": aid,
+                                "target": str(it.get("pane", "")) or sess,
+                                "lines": int(it.get("lines", 300)),
+                                "ansi": bool(it.get("ansi", True)),
+                            }
+                        )
+
+                    merged: dict[str, dict] = {}
+                    futures = {}
+                    for node, n_items in by_node.items():
+                        try:
+                            rpc_base = store.get_node_rpc(node)
+                        except Exception as err:
+                            for x in n_items:
+                                merged[x["key"]] = {"ok": False, "error": str(err)}
+                            continue
+                        futures[
+                            RPC_POOL.submit(
+                                call_node_rpc,
+                                rpc_base,
+                                expected_token,
+                                "POST",
+                                "/rpc/batch_capture",
+                                {"items": n_items},
+                            )
+                        ] = n_items
+
+                    for fut, n_items in futures.items():
+                        code, resp = fut.result(timeout=11.0)
+                        if code == 200 and resp.get("ok"):
+                            merged.update(resp.get("results", {}))
+                        else:
+                            err_msg = resp.get("error", f"HTTP {code}")
+                            for x in n_items:
+                                merged[x["key"]] = {"ok": False, "error": err_msg}
+
+                    return self._send_json(200, {"ok": True, "results": merged}, set_cookie)
+
+                if path == "/api/term/send":
+                    _, node, sess = store.resolve_target(str(body.get("agent", "")))
+                    pane = str(body.get("pane", "")) or sess
+                    rpc_base = store.get_node_rpc(node)
+                    code, resp = call_node_rpc(
+                        rpc_base,
+                        expected_token,
+                        "POST",
+                        "/rpc/send",
+                        {
+                            "target": pane,
+                            "text": str(body.get("text", "")),
+                            "enter": bool(body.get("enter", True)),
+                            "submit_key": str(body.get("submit_key", "enter")),
+                        },
+                    )
+                    return self._send_json(code, resp, set_cookie)
+
+                if path == "/api/term/key":
+                    _, node, sess = store.resolve_target(str(body.get("agent", "")))
+                    pane = str(body.get("pane", "")) or sess
+                    rpc_base = store.get_node_rpc(node)
+                    code, resp = call_node_rpc(
+                        rpc_base,
+                        expected_token,
+                        "POST",
+                        "/rpc/key",
+                        {"target": pane, "key": str(body.get("key", ""))},
+                    )
+                    return self._send_json(code, resp, set_cookie)
+
+                if path == "/api/term/new_session":
+                    node = store.normalize_node(str(body.get("node", "")))
+                    rpc_base = store.get_node_rpc(node)
+                    code, resp = call_node_rpc(
+                        rpc_base,
+                        expected_token,
+                        "POST",
+                        "/rpc/new_session",
+                        {
+                            "session": str(body.get("session", "")),
+                            "agent_type": str(body.get("agent_type", "agy")),
+                            "cwd": str(body.get("cwd", "~")),
+                        },
+                    )
+                    return self._send_json(code, resp, set_cookie)
+
+                if path == "/api/messages":
+                    msg = store.create_message(body)
+                    return self._send_json(200, {"ok": True, "message": msg}, set_cookie)
+
+                parts = [p for p in path.split("/") if p]
+                if len(parts) == 4 and parts[0] == "api" and parts[1] == "messages":
+                    msg_id = int(parts[2])
+                    action = parts[3]
+                    if action == "delivered":
+                        msg = store.mark_delivered(msg_id)
+                        return self._send_json(200, {"ok": True, "message": msg}, set_cookie)
+                    if action == "defer":
+                        msg = store.mark_deferred(msg_id, str(body.get("reason", "")))
+                        return self._send_json(200, {"ok": True, "message": msg}, set_cookie)
+                    if action == "ack":
+                        msg = store.mark_acked(
+                            msg_id,
+                            note=str(body.get("note", "")),
+                            reader=str(body.get("reader", "")),
+                        )
+                        return self._send_json(200, {"ok": True, "message": msg}, set_cookie)
+                    if action == "cancel":
+                        msg = store.mark_cancelled(msg_id, note=str(body.get("note", "")))
+                        return self._send_json(200, {"ok": True, "message": msg}, set_cookie)
+
+                return self._send_json(404, {"ok": False, "error": "not found"})
+            except KeyError as e:
+                return self._send_json(404, {"ok": False, "error": str(e)})
+            except ValueError as e:
+                return self._send_json(400, {"ok": False, "error": str(e)})
+            except Exception as e:
+                return self._send_json(500, {"ok": False, "error": str(e)})
+
+    return Handler
+
+
+def main():
+    cfg = load_config()
+    bind_host = cfg.get("bind_host", "127.0.0.1")
+    bind_port = int(cfg.get("bind_port", 8790))
+    token = cfg["token"].strip()
+    trust_ts = bool(cfg.get("trust_tailscale", True))
+    store = BoardStore(DB_PATH, cfg)
+    relay = RelayManager(cfg)
+    srv = ThreadingHTTPServer((bind_host, bind_port), make_handler(store, relay, token, trust_ts))
+    print(
+        f"[agent-board-hub] listening on http://{bind_host}:{bind_port} (db={DB_PATH})",
+        flush=True,
+    )
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

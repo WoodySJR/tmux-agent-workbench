@@ -1,0 +1,21 @@
+{
+  "node": "server-a",
+  "node_label": "Cloud Server A",
+  "hub_url": "http://100.64.0.10:8790",
+  "bind_host": "100.64.0.10",
+  "bind_port": 8790,
+  "trust_tailscale": true,
+  "token": "REPLACE_WITH_RANDOM_SECRET_TOKEN",
+  "node_order": ["laptop", "server-a", "server-b"],
+  "node_labels": {
+    "laptop": "Local MacBook",
+    "server-a": "Cloud Server A",
+    "server-b": "Cloud Server B"
+  },
+  "relay": {
+    "enabled": true,
+    "type": "local",
+    "root": "~/agent-relay",
+    "title": "Shared File Relay"
+  }
+}
