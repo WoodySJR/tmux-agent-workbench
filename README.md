@@ -21,7 +21,7 @@ Running multiple terminal AI agents across cloud servers and a local machine usu
 ## Core Capabilities
 
 ### 1. Multi-Window Web Desktop Workbench
-- **All machines on one canvas**: Monitor and chat with every `tmux` agent across Linux servers and macOS in one browser tab over Tailscale, WireGuard, or LAN.
+- **All machines on one canvas (Desktop + dedicated Mobile Touch UI)**: Monitor and chat with every `tmux` agent across Linux servers and macOS in one browser tab over Tailscale, WireGuard, or LAN. Phones automatically open the thumb-friendly PWA mobile console (`/m`, `100dvh` virtual-keyboard-safe, bottom tab bar, swipeable session pills), while desktops open the free-floating multi-window canvas.
 - **Free-floating, 8-way resizable windows**: Open as many agent windows as you need simultaneously. Drag titlebars to position, resize from any edge or corner, drag to screen edges for **left/right half-screen snap**, minimize to the top bar, or arrange with **`⊞ Auto-Tile`** / **`❐ Cascade`**.
 - **Per-window custom color coding**: Assign each agent window a distinct accent color (persisted in SQLite across desktop and mobile browsers) so parallel tasks are distinguishable at a glance.
 - **Full conversation transcript & virtual PTY height control**:

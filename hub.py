@@ -1259,6 +1259,7 @@ WEB_HTML = r"""<!doctype html>
           <option value="2000">Poll 2s</option>
           <option value="0">Paused</option>
         </select>
+        <a class="btn btn-sm" href="/m" style="text-decoration:none" title="Switch to mobile touch UI">📱 Mobile</a>
         <button class="btn btn-sm" id="btnRelay" onclick="switchDrawer('relay')">📁 Relay</button>
         <button class="btn btn-sm" id="btnDrawer" onclick="switchDrawer('board')">💬 Board <span id="pendingBadge"></span></button>
       </div>
@@ -2990,6 +2991,936 @@ boot();
 """
 
 
+MOBILE_HTML = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#0b1018">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Tmux Agent Mobile Workbench</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #080c12;
+    --bar: #0f1623;
+    --card: #131c2b;
+    --term: #05080d;
+    --bd: #233149;
+    --fg: #e6edf3;
+    --muted: #8b98ad;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --danger: #ef4444;
+    --acc: #3b82f6;
+    --cur-color: #3b82f6;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%; height: 100dvh;
+    overflow: hidden; background: var(--bg); color: var(--fg);
+    font: 14px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", Roboto, sans-serif;
+  }
+  .m-app {
+    display: flex; flex-direction: column; width: 100%; height: 100%; height: 100dvh;
+    padding-top: env(safe-area-inset-top, 0px);
+  }
+
+  /* Top Header + Horizontal Agent Pill Switcher */
+  .m-top {
+    background: var(--bar); border-bottom: 1px solid var(--bd);
+    display: flex; align-items: center; gap: 6px; padding: 7px 10px; min-height: 46px; flex-shrink: 0;
+  }
+  .live-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 8px var(--ok); flex-shrink: 0; }
+  .agent-pills {
+    display: flex; gap: 6px; overflow-x: auto; flex: 1; scrollbar-width: none; padding: 1px 0;
+  }
+  .agent-pills::-webkit-scrollbar { display: none; }
+  .apill {
+    display: inline-flex; align-items: center; gap: 5px; padding: 5px 10px;
+    border-radius: 99px; background: rgba(255,255,255,0.05); border: 1.5px solid var(--bd);
+    font: 600 12.5px/1 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap; flex-shrink: 0;
+  }
+  .apill.active {
+    background: color-mix(in srgb, var(--p-col, var(--acc)) 24%, #131c2b);
+    border-color: var(--p-col, var(--acc)); color: #fff;
+  }
+  .sdot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+  .dot-idle { background: var(--ok); }
+  .dot-busy { background: var(--warn); box-shadow: 0 0 5px var(--warn); }
+  .dot-typing, .dot-confirm_wait { background: #eab308; }
+  .dot-non_agent { background: #64748b; }
+
+  /* Views Container */
+  .m-views { flex: 1; display: flex; flex-direction: column; min-height: 0; position: relative; overflow: hidden; }
+  .m-view { flex: 1; display: none; flex-direction: column; min-height: 0; overflow: hidden; }
+  .m-view.active { display: flex; }
+
+  /* View 1: Terminal & Full Transcript */
+  .m-subbar {
+    background: linear-gradient(90deg, color-mix(in srgb, var(--cur-color) 24%, #101725) 0%, #101725 80%);
+    border-bottom: 1px solid var(--bd);
+    padding: 5px 10px; display: flex; justify-content: space-between; align-items: center; gap: 6px; font-size: 12px;
+  }
+  .m-term {
+    flex: 1; margin: 0; padding: 10px 11px; overflow-y: auto; overflow-x: auto;
+    background: var(--term); color: #dbe5f0;
+    font: 12.2px/1.44 "SF Mono", Menlo, Consolas, "PingFang SC", monospace;
+    white-space: pre-wrap; word-break: break-word; -webkit-overflow-scrolling: touch;
+  }
+  .m-jump {
+    position: absolute; right: 14px; bottom: 104px; z-index: 15;
+    background: rgba(37,99,235,0.94); color: #fff; border: 1px solid #60a5fa;
+    border-radius: 99px; padding: 5px 13px; font-size: 12px; font-weight: 600;
+    box-shadow: 0 4px 14px rgba(0,0,0,0.5); display: none;
+  }
+
+  .m-tr-wrap { flex: 1; display: none; flex-direction: column; min-height: 0; background: #070b12; }
+  .m-tr-wrap.open { display: flex; }
+  .m-tr-list { flex: 1; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 9px; -webkit-overflow-scrolling: touch; }
+  .tr-card { border: 1px solid #1e2b42; border-radius: 10px; padding: 9px 11px; background: #0e1625; }
+  .tr-card.role-user {
+    border-color: color-mix(in srgb, var(--cur-color) 55%, #1e2b42);
+    background: color-mix(in srgb, var(--cur-color) 14%, #0e1625);
+  }
+  .tr-text { white-space: pre-wrap; word-break: break-word; font: 13px/1.5 ui-monospace, Menlo, "PingFang SC", monospace; margin-top: 5px; }
+
+  /* Touch Key Strip (16px-safe, fat-finger friendly) */
+  .m-keybar {
+    height: 38px; min-height: 38px; background: var(--bar); border-top: 1px solid var(--bd);
+    display: flex; align-items: center; gap: 6px; padding: 0 8px;
+    overflow-x: auto; flex-wrap: nowrap; scrollbar-width: none; -webkit-overflow-scrolling: touch;
+  }
+  .m-keybar::-webkit-scrollbar { display: none; }
+  .m-keybar.collapsed { display: none !important; }
+  .mkbtn {
+    background: #182336; border: 1px solid #2c3d5b; color: #e2e8f0; border-radius: 7px;
+    height: 28px; padding: 0 10px; font: 600 12px/1 ui-monospace, monospace;
+    white-space: nowrap; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center;
+  }
+  .mkbtn-gold { color: #fcd34d; border-color: rgba(245,158,11,0.5); background: rgba(245,158,11,0.14); }
+  .mkbtn-warn { color: #fca5a5; border-color: rgba(239,68,68,0.4); }
+  .mkbtn-ok { color: #86efac; border-color: rgba(34,197,94,0.4); }
+
+  /* Mobile Chat Input Dock (16px font prevents iOS Safari auto-zoom!) */
+  .m-dock {
+    background: var(--card); border-top: 1px solid var(--bd);
+    padding: 6px 8px; display: flex; gap: 6px; align-items: flex-end; flex-shrink: 0;
+  }
+  .m-input {
+    flex: 1; min-width: 0; background: #060a10; color: var(--fg); border: 1px solid var(--bd);
+    border-radius: 10px; padding: 8px 11px; min-height: 38px; max-height: 115px;
+    font-size: 16px; line-height: 1.35; font-family: -apple-system, "PingFang SC", sans-serif;
+    resize: none;
+  }
+  .m-input:focus { outline: none; border-color: var(--cur-color); }
+  .mdock-btn {
+    height: 38px; min-width: 38px; padding: 0 11px; border-radius: 10px; border: 1px solid var(--bd);
+    background: #1a263b; color: var(--fg); font-size: 14px; font-weight: 600;
+    display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  .mdock-send { background: #2563eb; border-color: #3b82f6; color: #fff; padding: 0 14px; }
+
+  /* Scrollable Page Views (Sessions / Board / Relay) */
+  .m-scroll { flex: 1; overflow-y: auto; padding: 12px; -webkit-overflow-scrolling: touch; }
+  .m-card {
+    background: var(--card); border: 1px solid var(--bd); border-radius: 11px;
+    padding: 11px 13px; margin-bottom: 10px;
+  }
+  .node-sec-title {
+    font-size: 11.5px; font-weight: 700; color: var(--muted); text-transform: uppercase;
+    letter-spacing: 0.04em; margin: 10px 2px 7px; display: flex; justify-content: space-between;
+  }
+  .btn {
+    background: #1a263b; border: 1px solid var(--bd); color: var(--fg); border-radius: 8px;
+    padding: 6px 11px; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center; justify-content: center; gap: 4px; text-decoration: none;
+  }
+  .btn-primary { background: #2563eb; border-color: #3b82f6; color: #fff; }
+  .btn-sm { padding: 4px 9px; font-size: 12px; border-radius: 7px; }
+  .pill { padding: 2px 8px; border-radius: 99px; font-size: 11px; font-weight: 600; border: 1px solid var(--bd); }
+  .p-idle, .p-delivered { color: #60a5fa; border-color: rgba(96,165,250,0.4); background: rgba(96,165,250,0.1); }
+  .p-pending, .p-busy { color: var(--warn); border-color: rgba(245,158,11,0.4); background: rgba(245,158,11,0.1); }
+
+  .ftype-tile {
+    width: 36px; height: 36px; min-width: 36px; border-radius: 9px;
+    display: inline-flex; flex-direction: column; align-items: center; justify-content: center;
+    font: 800 9.5px/1 ui-monospace, monospace; border: 1px solid rgba(255,255,255,0.14);
+  }
+  .ftype-tile svg { width: 15px; height: 15px; margin-bottom: 2px; }
+
+  /* Bottom Tab Navigation */
+  .m-nav {
+    background: var(--bar); border-top: 1px solid var(--bd);
+    display: grid; grid-template-columns: repeat(4, 1fr);
+    padding-bottom: env(safe-area-inset-bottom, 0px); flex-shrink: 0;
+  }
+  .m-tab {
+    padding: 7px 4px 8px; border: none; background: transparent; color: var(--muted);
+    display: flex; flex-direction: column; align-items: center; gap: 2px; font-size: 11px; font-weight: 600;
+  }
+  .m-tab .ico { font-size: 17px; line-height: 1.1; }
+  .m-tab.active { color: #60a5fa; }
+
+  /* Modal / Sheet */
+  .sheet-mask {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.65); z-index: 200;
+    display: none; align-items: flex-end; justify-content: center;
+  }
+  .sheet-mask.open { display: flex; }
+  .sheet-box {
+    background: var(--card); border-top: 1px solid var(--bd); border-radius: 16px 16px 0 0;
+    width: 100%; max-width: 540px; padding: 16px 16px calc(18px + env(safe-area-inset-bottom, 0px));
+  }
+  .f-row { margin-bottom: 12px; }
+  .f-row label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 5px; font-weight: 600; }
+  .f-row input, .f-row select, .ctrl-input {
+    width: 100%; background: #070b11; color: var(--fg); border: 1px solid var(--bd);
+    border-radius: 9px; padding: 9px 11px; font-size: 16px;
+  }
+</style>
+</head>
+<body>
+<div class="m-app">
+  <!-- Top Bar -->
+  <header class="m-top">
+    <span class="live-dot" id="liveDot"></span>
+    <div class="agent-pills" id="topPills"></div>
+    <button class="btn btn-primary btn-sm" onclick="openNewSheet()">+New</button>
+  </header>
+
+  <!-- Main Views -->
+  <div class="m-views">
+    <!-- TAB 1: Live Terminal Console -->
+    <section class="m-view active" id="view-term">
+      <div class="m-subbar">
+        <div style="display:flex;align-items:center;gap:7px;min-width:0;overflow:hidden">
+          <button id="colorBtn" onclick="openColorSheet()" style="width:15px;height:15px;border-radius:50%;background:var(--cur-color);border:2px solid #fff;padding:0;flex-shrink:0"></button>
+          <strong id="curTitle" style="font-family:ui-monospace,monospace;white-space:nowrap">Select Session</strong>
+          <span class="pill p-idle" id="curState">-</span>
+        </div>
+        <div style="display:flex;gap:5px;flex-shrink:0">
+          <button class="btn btn-sm" id="btnTr" onclick="toggleMobileTranscript()">📜 Log</button>
+          <button class="btn btn-sm" onclick="openOptsSheet()">⋯ Options</button>
+        </div>
+      </div>
+
+      <pre class="m-term" id="mScreen">Tap any agent pill above or in the Sessions tab to start chatting.</pre>
+      <button class="m-jump" id="mJump" onclick="scrollTermBottom(true)">↓ Latest</button>
+
+      <div class="m-tr-wrap" id="mTrWrap">
+        <div style="padding:7px 10px;background:#0f1726;border-bottom:1px solid var(--bd);display:flex;gap:6px;align-items:center">
+          <input id="mTrSearch" class="ctrl-input" placeholder="Search full transcript..." oninput="renderMobileTranscript()" style="padding:6px 10px;font-size:14px">
+          <button class="btn btn-sm" onclick="loadMobileTranscript()">↻</button>
+          <button class="btn btn-primary btn-sm" onclick="toggleMobileTranscript()">Live PTY</button>
+        </div>
+        <div class="m-tr-list" id="mTrList"></div>
+      </div>
+
+      <div class="m-keybar" id="mKeybar">
+        <button class="mkbtn mkbtn-warn" onclick="sendKey('esc')">Esc</button>
+        <button class="mkbtn mkbtn-gold" onclick="triggerSendNow()">⚡SendNow</button>
+        <button class="mkbtn" onclick="sendSlash('/model')">Model</button>
+        <button class="mkbtn" onclick="sendSlash('/usage')">Usage</button>
+        <button class="mkbtn" onclick="sendKey('stab')">S+Tab</button>
+        <button class="mkbtn" onclick="sendKey('ctrlo')">^O</button>
+        <button class="mkbtn" onclick="sendKey('pgup')">PgUp</button>
+        <button class="mkbtn" onclick="sendKey('pgdn')">PgDn</button>
+        <button class="mkbtn mkbtn-ok" onclick="sendKey('y')">y</button>
+        <button class="mkbtn mkbtn-warn" onclick="sendKey('n')">n</button>
+        <button class="mkbtn" onclick="sendKey('up')">↑</button>
+        <button class="mkbtn" onclick="sendKey('down')">↓</button>
+        <button class="mkbtn" onclick="sendKey('tab')">Tab</button>
+        <button class="mkbtn" onclick="sendKey('enter')">↵</button>
+        <select class="mkbtn" onchange="runMore(this)">
+          <option value="">More▾</option>
+          <option value="cmd:/effort">/effort</option>
+          <option value="cmd:/context">/context</option>
+          <option value="cmd:/compact">/compact</option>
+          <option value="cmd:/diff">/diff</option>
+          <option value="cmd:/tasks">/tasks</option>
+          <option value="cmd:/resume">/resume</option>
+          <option value="esc2">Esc×2 (Rewind)</option>
+          <option value="ctrlr">Ctrl+R (Review)</option>
+          <option value="ctrlk">Ctrl+K (Approve sub)</option>
+          <option value="alts">Alt+S (Swarm)</option>
+          <option value="ctrlc">Ctrl+C (Interrupt)</option>
+        </select>
+        <select class="mkbtn" id="mCollab" onchange="insertCollab(this)">
+          <option value="">@Collab▾</option>
+        </select>
+      </div>
+
+      <div class="m-dock">
+        <button class="mdock-btn" id="btnKeyToggle" onclick="toggleKeybar()">⌨</button>
+        <textarea class="m-input" id="mInput" rows="1" placeholder="Message active agent..." oninput="autoGrow(this)"></textarea>
+        <button class="mdock-btn" id="btnMode" onclick="toggleMode()" title="Toggle Direct PTY / Queue until idle">⚡</button>
+        <button class="mdock-btn mdock-send" onclick="submitMobileChat('enter')">Send</button>
+      </div>
+    </section>
+
+    <!-- TAB 2: All Nodes & Sessions List -->
+    <section class="m-view" id="view-sessions">
+      <div class="m-scroll">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+          <strong style="font-size:16px">Connected Nodes & Sessions</strong>
+          <a class="btn btn-sm" href="/?view=desktop">🖥 Desktop View</a>
+        </div>
+        <div id="mSessionsList"></div>
+      </div>
+    </section>
+
+    <!-- TAB 3: Message Board -->
+    <section class="m-view" id="view-board">
+      <div class="m-scroll">
+        <form class="m-card" onsubmit="postBoard(event)">
+          <div style="display:flex;gap:6px;margin-bottom:8px">
+            <select id="bTarget" class="ctrl-input" style="flex:1;padding:7px 9px;font-size:14px">
+              <option value="#board">#board (Broadcast · no Enter wakeup)</option>
+            </select>
+            <button type="submit" class="btn btn-primary">Post</button>
+          </div>
+          <input id="bBody" class="ctrl-input" placeholder="Broadcast or queue a message..." style="padding:8px 10px" required>
+        </form>
+        <div id="mBoardList"></div>
+      </div>
+    </section>
+
+    <!-- TAB 4: File Relay -->
+    <section class="m-view" id="view-relay">
+      <div class="m-scroll">
+        <div class="m-card" style="padding:10px">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+            <strong id="mRelayTitle">📁 File Relay</strong>
+            <div style="display:flex;gap:6px">
+              <label class="btn btn-primary btn-sm">
+                ⬆ Upload
+                <input type="file" multiple style="display:none" onchange="uploadFiles(this)">
+              </label>
+              <button class="btn btn-sm" onclick="loadRelay(STATE.relayPath, true)">↻</button>
+            </div>
+          </div>
+          <div id="mRelayCrumb" style="font-size:12px;color:var(--muted);margin-bottom:8px;word-break:break-all"></div>
+          <div style="display:flex;gap:6px">
+            <input id="mRelaySearch" class="ctrl-input" placeholder="Filter files..." oninput="renderRelay()" style="flex:1;padding:7px 10px;font-size:14px">
+            <select id="mRelaySort" class="ctrl-input" onchange="changeSort(this.value)" style="width:128px;padding:7px 8px;font-size:13px">
+              <option value="time_desc">Time ↓ Newest</option>
+              <option value="time_asc">Time ↑ Oldest</option>
+              <option value="name_asc">Name A→Z</option>
+              <option value="name_desc">Name Z→A</option>
+              <option value="type_asc">By Type</option>
+              <option value="size_desc">By Size</option>
+            </select>
+          </div>
+        </div>
+        <div id="mRelayList"></div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Bottom Navigation Bar -->
+  <nav class="m-nav">
+    <button class="m-tab active" data-v="term" onclick="switchTab('term')">
+      <span class="ico">⌨️</span><span>Console</span>
+    </button>
+    <button class="m-tab" data-v="sessions" onclick="switchTab('sessions')">
+      <span class="ico">🧭</span><span>Sessions</span>
+    </button>
+    <button class="m-tab" data-v="board" onclick="switchTab('board')">
+      <span class="ico">💬</span><span>Board <b id="mPendCnt"></b></span>
+    </button>
+    <button class="m-tab" data-v="relay" onclick="switchTab('relay')">
+      <span class="ico">📁</span><span>Relay</span>
+    </button>
+  </nav>
+</div>
+
+<!-- Sheet: Window Options (Height / Lines) -->
+<div class="sheet-mask" id="optsSheet" onclick="if(event.target===this)this.classList.remove('open')">
+  <div class="sheet-box">
+    <h3 style="margin:0 0 12px;font-size:16px">Window & Virtual Canvas Settings</h3>
+    <div class="f-row">
+      <label>Remote Virtual PTY Height (unlocks alt-screen row height)</label>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button class="btn" onclick="resizePty(60)">60 rows</button>
+        <button class="btn btn-primary" onclick="resizePty(120)">120 rows</button>
+        <button class="btn" onclick="resizePty(180)">180 rows</button>
+        <button class="btn" onclick="resizePty('auto')">Auto</button>
+      </div>
+    </div>
+    <div class="f-row">
+      <label>tmux Scrollback Capture Lines</label>
+      <select id="optLines" onchange="STATE.lines=Number(this.value);pullTerm(true);document.getElementById('optsSheet').classList.remove('open')">
+        <option value="300">300 lines</option>
+        <option value="800">800 lines</option>
+        <option value="2000">2000 lines</option>
+      </select>
+    </div>
+  </div>
+</div>
+
+<!-- Sheet: Color Picker -->
+<div class="sheet-mask" id="colorSheet" onclick="if(event.target===this)this.classList.remove('open')">
+  <div class="sheet-box">
+    <h3 style="margin:0 0 14px;font-size:16px">Choose Theme Color</h3>
+    <div id="colorGrid" style="display:flex;gap:12px;flex-wrap:wrap;justify-content:center;padding:6px 0"></div>
+  </div>
+</div>
+
+<!-- Sheet: New Session -->
+<div class="sheet-mask" id="newSheet" onclick="if(event.target===this)this.classList.remove('open')">
+  <div class="sheet-box">
+    <h3 style="margin:0 0 12px;font-size:16px">New Agent Window (tmux)</h3>
+    <form onsubmit="createSess(event)">
+      <div class="f-row"><label>Target Node</label><select id="mNewNode"></select></div>
+      <div class="f-row"><label>Session Name</label><input id="mNewName" placeholder="e.g. mobile_task" pattern="[A-Za-z0-9_.-]{1,40}" required></div>
+      <div class="f-row">
+        <label>Startup CLI</label>
+        <select id="mNewType">
+          <option value="agy">Antigravity (agy)</option>
+          <option value="claude">Claude Code (claude)</option>
+          <option value="codex">Codex CLI</option>
+          <option value="bash">Plain Shell (bash/zsh)</option>
+        </select>
+      </div>
+      <div class="f-row"><label>Working Directory</label><input id="mNewCwd" value="~"></div>
+      <div style="display:flex;gap:8px;justify-content:flex-end">
+        <button type="button" class="btn" onclick="document.getElementById('newSheet').classList.remove('open')">Cancel</button>
+        <button type="submit" class="btn btn-primary">Create</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<script>
+const PALETTE = ['#3b82f6','#10b981','#a855f7','#f59e0b','#f43f5e','#06b6d4','#ec4899','#84cc16'];
+const ANSI_16 = ['#1e293b','#ef4444','#22c55e','#eab308','#3b82f6','#c084fc','#06b6d4','#e2e8f0','#64748b','#f87171','#4ade80','#facc15','#60a5fa','#e879f9','#22d3ee','#ffffff'];
+const STATE_NAMES = {
+  idle: 'idle', busy: 'busy', typing: 'typing', confirm_wait: 'confirm', non_agent: 'shell',
+  pending: 'pending', delivered: 'delivered', posted: 'posted', acked: 'acked', throttled: 'throttled', cancelled: 'cancelled'
+};
+
+function escHtml(s) { return (s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+function hashColor(aid) { let h = 0; for (let i = 0; i < aid.length; i++) h = ((h << 5) - h + aid.charCodeAt(i)) | 0; return PALETTE[Math.abs(h) % PALETTE.length]; }
+function xterm256(n) {
+  if (n < 16) return ANSI_16[n];
+  if (n >= 232) { const g = 8 + (n - 232) * 10; return `rgb(${g},${g},${g})`; }
+  n -= 16; const r = Math.floor(n / 36), g = Math.floor((n % 36) / 6), b = n % 6;
+  const v = x => x === 0 ? 0 : 55 + x * 40; return `rgb(${v(r)},${v(g)},${v(b)})`;
+}
+function ansiToHtml(raw) {
+  if (!raw) return '';
+  const re = /\x1b\[([0-9;]*)m/g;
+  let out = '', last = 0, m, fg = null, bg = null, bold = false, dim = false, ul = false, open = false;
+  while ((m = re.exec(raw)) !== null) {
+    if (m.index > last) out += escHtml(raw.slice(last, m.index));
+    last = re.lastIndex;
+    const codes = m[1] === '' ? [0] : m[1].split(';').map(Number);
+    for (let i = 0; i < codes.length; i++) {
+      const c = codes[i];
+      if (c === 0) { fg = bg = null; bold = dim = ul = false; }
+      else if (c === 1) bold = true; else if (c === 2) dim = true; else if (c === 4) ul = true;
+      else if (c === 22) { bold = false; dim = false; } else if (c === 24) ul = false;
+      else if (c >= 30 && c <= 37) fg = ANSI_16[c - 30]; else if (c === 39) fg = null;
+      else if (c >= 40 && c <= 47) bg = ANSI_16[c - 40]; else if (c === 49) bg = null;
+      else if (c >= 90 && c <= 97) fg = ANSI_16[c - 90 + 8]; else if (c >= 100 && c <= 107) bg = ANSI_16[c - 100 + 8];
+      else if (c === 38 || c === 48) {
+        const isFg = (c === 38);
+        if (codes[i+1] === 5 && codes[i+2] !== undefined) { const col = xterm256(codes[i+2]); if (isFg) fg = col; else bg = col; i += 2; }
+        else if (codes[i+1] === 2 && codes[i+4] !== undefined) { const col = `rgb(${codes[i+2]},${codes[i+3]},${codes[i+4]})`; if (isFg) fg = col; else bg = col; i += 4; }
+      }
+    }
+    if (open) { out += '</span>'; open = false; }
+    const st = []; if (fg) st.push('color:'+fg); if (bg) st.push('background-color:'+bg); if (bold) st.push('font-weight:700'); if (dim) st.push('opacity:0.68'); if (ul) st.push('text-decoration:underline');
+    if (st.length) { out += `<span style="${st.join(';')}">`; open = true; }
+  }
+  if (last < raw.length) out += escHtml(raw.slice(last));
+  if (open) out += '</span>';
+  return out.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+}
+
+const STATE = {
+  tab: 'term',
+  nodes: [],
+  agents: [],
+  messages: [],
+  curAgent: localStorage.getItem('m_cur_agent') || '',
+  colors: JSON.parse(localStorage.getItem('wb_colors_v1') || '{}'),
+  hideKeys: localStorage.getItem('m_hide_keys') === '1',
+  mode: 'direct',
+  lines: 300,
+  pinned: true,
+  lastContent: '',
+  trOpen: false,
+  trTurns: [],
+  relayPath: '',
+  relayItems: [],
+  relaySort: localStorage.getItem('wb_relay_sort') || 'time_desc',
+};
+
+async function api(p, opts) { const r = await fetch(p, opts); return await r.json(); }
+function getAgent(id) { return STATE.agents.find(a => a.agent_id === id) || null; }
+function getColor(id) { return STATE.colors[id] || getAgent(id)?.color || hashColor(id); }
+
+function switchTab(v) {
+  STATE.tab = v;
+  document.querySelectorAll('.m-view').forEach(el => el.classList.toggle('active', el.id === 'view-' + v));
+  document.querySelectorAll('.m-tab').forEach(el => el.classList.toggle('active', el.dataset.v === v));
+  if (v === 'relay' && !STATE.relayItems.length) loadRelay('');
+  if (v === 'term') pullTerm(true);
+}
+
+function selectAgent(aid) {
+  STATE.curAgent = aid;
+  localStorage.setItem('m_cur_agent', aid);
+  STATE.lastContent = '';
+  STATE.pinned = true;
+  if (STATE.trOpen) loadMobileTranscript();
+  applyTheme();
+  renderTopPills();
+  renderSessionsTab();
+  switchTab('term');
+  pullTerm(true);
+}
+
+function applyTheme() {
+  const col = STATE.curAgent ? getColor(STATE.curAgent) : '#3b82f6';
+  document.documentElement.style.setProperty('--cur-color', col);
+  document.getElementById('curTitle').textContent = STATE.curAgent || 'No session';
+}
+
+function renderTopPills() {
+  const box = document.getElementById('topPills');
+  box.innerHTML = STATE.agents.map(a => {
+    const col = getColor(a.agent_id);
+    const act = a.agent_id === STATE.curAgent;
+    return `
+      <div class="apill ${act ? 'active' : ''}" style="--p-col:${col}" onclick="selectAgent('${escHtml(a.agent_id)}')">
+        <span class="sdot dot-${escHtml(a.state)}"></span>
+        <span>${escHtml(a.agent_id)}</span>
+      </div>`;
+  }).join('') || '<span style="color:var(--muted);font-size:12px">No online sessions</span>';
+
+  const colSel = document.getElementById('mCollab');
+  colSel.innerHTML = ['<option value="">@Collab▾</option>'].concat(
+    STATE.agents.filter(x => x.agent_id !== STATE.curAgent).map(x => `<option value="${escHtml(x.agent_id)}">${escHtml(x.agent_id)}</option>`)
+  ).join('');
+}
+
+function renderSessionsTab() {
+  const nodeMap = new Map();
+  for (const n of STATE.nodes) nodeMap.set(n.node, n.label || n.node);
+  for (const a of STATE.agents) if (!nodeMap.has(a.node)) nodeMap.set(a.node, a.node);
+
+  let html = '';
+  for (const [node, label] of nodeMap.entries()) {
+    const list = STATE.agents.filter(a => a.node === node);
+    html += `<div class="node-sec-title"><span>${escHtml(label)} (${escHtml(node)})</span><span>${list.length} online</span></div>`;
+    if (!list.length) {
+      html += `<div class="m-card" style="color:var(--muted);font-size:12.5px">No active tmux sessions</div>`;
+      continue;
+    }
+    html += list.map(a => {
+      const col = getColor(a.agent_id);
+      const prev = (a.preview || '').split('\n').slice(-3).join('\n');
+      return `
+        <div class="m-card" style="border-left:4px solid ${col}" onclick="selectAgent('${escHtml(a.agent_id)}')">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <strong style="font-family:ui-monospace,monospace;font-size:14.5px">${escHtml(a.agent_id)}</strong>
+            <span class="pill p-${a.state==='busy'?'busy':'idle'}">${escHtml(a.cmd)} · ${escHtml(STATE_NAMES[a.state]||a.state)}</span>
+          </div>
+          ${a.cwd ? `<div style="color:var(--muted);font-size:11.5px;margin-top:3px">${escHtml(a.cwd)}</div>` : ''}
+          ${prev ? `<pre style="margin:7px 0 0;padding:7px;background:#070b11;border-radius:7px;font-size:11px;color:#94a3b8;white-space:pre-wrap;word-break:break-all;max-height:74px;overflow:hidden">${escHtml(prev)}</pre>` : ''}
+        </div>`;
+    }).join('');
+  }
+  document.getElementById('mSessionsList').innerHTML = html;
+
+  const nSel = document.getElementById('mNewNode');
+  const cur = nSel.value;
+  nSel.innerHTML = [...nodeMap.entries()].map(([n, l]) => `<option value="${escHtml(n)}">${escHtml(l)} (${escHtml(n)})</option>`).join('');
+  if (cur && nodeMap.has(cur)) nSel.value = cur;
+
+  const bSel = document.getElementById('bTarget');
+  const bCur = bSel.value;
+  bSel.innerHTML = ['<option value="#board">#board (Broadcast · no Enter wakeup)</option>'].concat(
+    STATE.agents.map(a => `<option value="${escHtml(a.agent_id)}">${escHtml(a.agent_id)} (${escHtml(STATE_NAMES[a.state]||a.state)})</option>`)
+  ).join('');
+  if (bCur) bSel.value = bCur;
+}
+
+/* --- Live Terminal Capture & Controls --- */
+const scrEl = document.getElementById('mScreen');
+scrEl.addEventListener('scroll', () => {
+  const dist = scrEl.scrollHeight - scrEl.scrollTop - scrEl.clientHeight;
+  STATE.pinned = dist < 36;
+  document.getElementById('mJump').style.display = (!STATE.trOpen && !STATE.pinned) ? 'block' : 'none';
+});
+
+function scrollTermBottom(force = false) {
+  if (force || STATE.pinned) {
+    scrEl.scrollTop = scrEl.scrollHeight;
+    STATE.pinned = true;
+    document.getElementById('mJump').style.display = 'none';
+  }
+}
+
+async function pullTerm(forceScroll = false) {
+  if (STATE.tab !== 'term' || STATE.trOpen || !STATE.curAgent) return;
+  const a = getAgent(STATE.curAgent);
+  const pane = a?.pane_target || (STATE.curAgent.split('@')[0] + ':0.0');
+  try {
+    const res = await api(`/api/term/capture?agent=${encodeURIComponent(STATE.curAgent)}&pane=${encodeURIComponent(pane)}&lines=${STATE.lines}&ansi=1`);
+    if (!res.ok) return;
+    const stEl = document.getElementById('curState');
+    stEl.textContent = `${res.cmd} · ${STATE_NAMES[res.state] || res.state}`;
+    stEl.className = `pill p-${res.state === 'busy' ? 'busy' : 'idle'}`;
+
+    const sel = window.getSelection();
+    if (!forceScroll && sel && !sel.isCollapsed) return;
+
+    if (STATE.lastContent !== res.content) {
+      STATE.lastContent = res.content;
+      const wasPinned = STATE.pinned || forceScroll;
+      scrEl.innerHTML = ansiToHtml(res.content);
+      if (wasPinned) scrollTermBottom(true);
+    } else if (forceScroll) {
+      scrollTermBottom(true);
+    }
+  } catch (e) {}
+}
+
+function autoGrow(el) {
+  el.style.height = '38px';
+  el.style.height = Math.min(115, el.scrollHeight) + 'px';
+}
+
+function toggleKeybar() {
+  STATE.hideKeys = !STATE.hideKeys;
+  localStorage.setItem('m_hide_keys', STATE.hideKeys ? '1' : '0');
+  document.getElementById('mKeybar').classList.toggle('collapsed', STATE.hideKeys);
+}
+
+function toggleMode() {
+  STATE.mode = (STATE.mode === 'queue') ? 'direct' : 'queue';
+  const b = document.getElementById('btnMode');
+  b.textContent = STATE.mode === 'queue' ? '⏳' : '⚡';
+}
+
+async function submitMobileChat(submitKey = 'enter') {
+  if (!STATE.curAgent) return;
+  const inp = document.getElementById('mInput');
+  const text = inp.value;
+  if (!text.trim()) return;
+  const a = getAgent(STATE.curAgent);
+  const pane = a?.pane_target || (STATE.curAgent.split('@')[0] + ':0.0');
+  inp.value = '';
+  inp.style.height = '38px';
+
+  if (STATE.mode === 'queue' && submitKey === 'enter') {
+    const res = await api('/api/messages', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ sender: 'mobile@web', recipient: STATE.curAgent, kind: 'dm', body: text })
+    });
+    if (!res.ok) { inp.value = text; alert(res.error || 'Failed to send'); return; }
+    refreshMeta();
+  } else {
+    const res = await api('/api/term/send', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ agent: STATE.curAgent, pane, text, enter: true, submit_key: submitKey })
+    });
+    if (!res.ok) { inp.value = text; alert(res.error || 'Failed to send'); return; }
+    STATE.pinned = true;
+    setTimeout(() => pullTerm(true), 200);
+    setTimeout(() => pullTerm(true), 750);
+  }
+}
+
+async function sendKey(k) {
+  if (!STATE.curAgent) return;
+  const a = getAgent(STATE.curAgent);
+  const pane = a?.pane_target || (STATE.curAgent.split('@')[0] + ':0.0');
+  await api('/api/term/key', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ agent: STATE.curAgent, pane, key: k })
+  });
+  setTimeout(() => pullTerm(false), 180);
+}
+
+async function sendSlash(cmd) {
+  if (!STATE.curAgent) return;
+  const a = getAgent(STATE.curAgent);
+  const pane = a?.pane_target || (STATE.curAgent.split('@')[0] + ':0.0');
+  await api('/api/term/send', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ agent: STATE.curAgent, pane, text: cmd, enter: true })
+  });
+  setTimeout(() => pullTerm(true), 240);
+}
+
+async function triggerSendNow() {
+  const inp = document.getElementById('mInput');
+  if (inp.value.trim()) await submitMobileChat('altm');
+  else await sendKey('altm');
+}
+
+function runMore(sel) {
+  const v = sel.value; sel.value = '';
+  if (!v) return;
+  if (v.startsWith('cmd:')) sendSlash(v.slice(4));
+  else if (v === 'esc2') { sendKey('esc'); setTimeout(() => sendKey('esc'), 120); }
+  else sendKey(v);
+}
+
+function insertCollab(sel) {
+  const t = sel.value; sel.value = '';
+  if (!t) return;
+  const inp = document.getElementById('mInput');
+  inp.value = (inp.value ? inp.value.trimEnd() + '\n' : '') + `Please coordinate with ${t} via \`msg send ${t} "..."\`: `;
+  autoGrow(inp); inp.focus();
+}
+
+/* --- Mobile Full Conversation Transcript --- */
+function toggleMobileTranscript() {
+  STATE.trOpen = !STATE.trOpen;
+  document.getElementById('mScreen').style.display = STATE.trOpen ? 'none' : 'block';
+  document.getElementById('mTrWrap').classList.toggle('open', STATE.trOpen);
+  document.getElementById('btnTr').classList.toggle('btn-primary', STATE.trOpen);
+  if (STATE.trOpen) {
+    document.getElementById('mJump').style.display = 'none';
+    loadMobileTranscript();
+  } else {
+    pullTerm(true);
+  }
+}
+
+async function loadMobileTranscript() {
+  if (!STATE.curAgent) return;
+  const listEl = document.getElementById('mTrList');
+  listEl.innerHTML = `<div style="color:var(--muted);text-align:center;padding:24px">Loading full conversation transcript...</div>`;
+  const a = getAgent(STATE.curAgent);
+  const pane = a?.pane_target || (STATE.curAgent.split('@')[0] + ':0.0');
+  const res = await api(`/api/term/transcript?agent=${encodeURIComponent(STATE.curAgent)}&pane=${encodeURIComponent(pane)}&limit=400`);
+  if (!res.ok) { listEl.innerHTML = `<div style="color:var(--danger);padding:16px">${escHtml(res.error||'Failed to load')}</div>`; return; }
+  STATE.trTurns = res.turns || [];
+  renderMobileTranscript(true);
+}
+
+function renderMobileTranscript(scrollEnd = false) {
+  const q = (document.getElementById('mTrSearch').value || '').trim().toLowerCase();
+  const list = STATE.trTurns.filter(t => !q || (t.text || '').toLowerCase().includes(q));
+  const box = document.getElementById('mTrList');
+  box.innerHTML = list.map((t, i) => `
+    <div class="tr-card role-${escHtml(t.role)}">
+      <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;color:var(--muted)">
+        <strong>${t.role === 'user' ? '🧑 User' : (t.role === 'assistant' ? '🤖 Agent' : '🖥 Terminal History')}</strong>
+        <button class="btn btn-sm" style="padding:2px 8px;font-size:11px" onclick="navigator.clipboard?.writeText(STATE.trTurns[${i}]?.text||'')">Copy</button>
+      </div>
+      <div class="tr-text">${escHtml(t.text)}</div>
+    </div>`).join('') || `<div style="color:var(--muted);text-align:center;padding:24px">No matching content</div>`;
+  if (scrollEnd) box.scrollTop = box.scrollHeight;
+}
+
+/* --- Sheets: Resize, Color, New Session --- */
+function openOptsSheet() { document.getElementById('optsSheet').classList.add('open'); }
+async function resizePty(val) {
+  if (!STATE.curAgent) return;
+  const a = getAgent(STATE.curAgent);
+  const pane = a?.pane_target || (STATE.curAgent.split('@')[0] + ':0.0');
+  const body = val === 'auto' ? { agent: STATE.curAgent, pane, mode: 'auto' } : { agent: STATE.curAgent, pane, mode: 'manual', rows: val, cols: 110 };
+  await api('/api/term/resize', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
+  document.getElementById('optsSheet').classList.remove('open');
+  setTimeout(() => pullTerm(true), 250);
+}
+
+function openColorSheet() {
+  if (!STATE.curAgent) return;
+  document.getElementById('colorGrid').innerHTML = PALETTE.map(hex =>
+    `<button onclick="pickColor('${hex}')" style="width:40px;height:40px;border-radius:50%;background:${hex};border:3px solid #fff"></button>`
+  ).join('');
+  document.getElementById('colorSheet').classList.add('open');
+}
+async function pickColor(hex) {
+  if (!STATE.curAgent) return;
+  STATE.colors[STATE.curAgent] = hex;
+  localStorage.setItem('wb_colors_v1', JSON.stringify(STATE.colors));
+  document.getElementById('colorSheet').classList.remove('open');
+  applyTheme(); renderTopPills(); renderSessionsTab();
+  await api('/api/agents/color', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ agent_id: STATE.curAgent, color: hex }) });
+}
+
+function openNewSheet() { document.getElementById('newSheet').classList.add('open'); }
+async function createSess(e) {
+  e.preventDefault();
+  const payload = {
+    node: document.getElementById('mNewNode').value,
+    session: document.getElementById('mNewName').value.trim(),
+    agent_type: document.getElementById('mNewType').value,
+    cwd: document.getElementById('mNewCwd').value.trim() || '~'
+  };
+  const res = await api('/api/term/new_session', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
+  if (!res.ok) { alert(res.error || 'Failed to create session'); return; }
+  document.getElementById('mNewName').value = '';
+  document.getElementById('newSheet').classList.remove('open');
+  await refreshMeta();
+  selectAgent(res.agent_id);
+}
+
+/* --- Board & File Relay --- */
+function renderBoard() {
+  const pend = STATE.messages.filter(m => m.status === 'pending').length;
+  document.getElementById('mPendCnt').textContent = pend ? `(${pend})` : '';
+  document.getElementById('mBoardList').innerHTML = STATE.messages.map(m => `
+    <div class="m-card">
+      <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:6px">
+        <span><strong>#${m.id}</strong> ${escHtml(m.sender)} → <strong>${escHtml(m.recipient)}</strong></span>
+        <span class="pill p-${m.status==='pending'?'pending':'idle'}">${escHtml(STATE_NAMES[m.status]||m.status)}</span>
+      </div>
+      <pre style="margin:0;padding:8px;background:#070b11;border-radius:7px;white-space:pre-wrap;word-break:break-word;font-size:12px">${escHtml(m.body)}</pre>
+      ${m.defer_reason ? `<div style="color:#fcd34d;font-size:11.5px;margin-top:5px">⏳ ${escHtml(m.defer_reason)}</div>` : ''}
+      <div style="display:flex;justify-content:flex-end;gap:6px;margin-top:8px">
+        ${['pending','throttled'].includes(m.status) ? `<button class="btn btn-sm" style="color:#fca5a5" onclick="actMsg(${m.id},'cancel')">Cancel</button>` : ''}
+        ${!['acked','cancelled'].includes(m.status) ? `<button class="btn btn-sm" onclick="actMsg(${m.id},'ack')">Ack</button>` : ''}
+      </div>
+    </div>`).join('') || `<div style="color:var(--muted);text-align:center;padding:24px">No messages</div>`;
+}
+async function actMsg(id, act) {
+  await api(`/api/messages/${id}/${act}`, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({note:'Handled via Mobile UI'}) });
+  refreshMeta();
+}
+async function postBoard(e) {
+  e.preventDefault();
+  const t = document.getElementById('bTarget').value;
+  const b = document.getElementById('bBody').value;
+  const res = await api('/api/messages', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ sender:'mobile@web', recipient:t, kind:t==='#board'?'broadcast':'dm', body:b }) });
+  if (!res.ok) { alert(res.error || 'Failed to send'); return; }
+  document.getElementById('bBody').value = '';
+  refreshMeta();
+}
+
+function fmtBytes(n) { if (!n || n <= 0) return '-'; const u = ['B','KB','MB','GB']; let i = 0, v = n; while (v >= 1024 && i < 3) { v /= 1024; i++; } return `${v.toFixed(i?1:0)} ${u[i]}`; }
+function fmtDate(iso) { if (!iso) return ''; const d = new Date(iso); if (isNaN(d)) return ''; const p = x => String(x).padStart(2,'0'); return `${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`; }
+function isPrev(n) { return /\.(png|jpe?g|gif|webp|svg|pdf|md|txt|json|log|csv|html?)$/i.test(n); }
+
+function fileLogo(name, isDir) {
+  if (isDir) return { tag:'DIR', fg:'#38bdf8', bg:'rgba(56,189,248,0.15)' };
+  const ext = (name.includes('.') ? name.split('.').pop() : '').toLowerCase();
+  if (ext === 'pdf') return { tag:'PDF', fg:'#f87171', bg:'rgba(239,68,68,0.16)' };
+  if (['png','jpg','jpeg','gif','webp','svg'].includes(ext)) return { tag:'IMG', fg:'#34d399', bg:'rgba(16,185,129,0.16)' };
+  if (['ppt','pptx','key'].includes(ext)) return { tag:'PPT', fg:'#fb923c', bg:'rgba(249,115,22,0.16)' };
+  if (['doc','docx'].includes(ext)) return { tag:'DOC', fg:'#60a5fa', bg:'rgba(59,130,246,0.16)' };
+  if (['xls','xlsx','csv'].includes(ext)) return { tag:ext==='csv'?'CSV':'XLS', fg:'#4ade80', bg:'rgba(34,197,94,0.16)' };
+  if (['zip','tar','gz','tgz','7z','rar'].includes(ext)) return { tag:'ZIP', fg:'#facc15', bg:'rgba(234,179,8,0.16)' };
+  if (['md','txt','tex','log'].includes(ext)) return { tag:ext.toUpperCase().slice(0,3), fg:'#c084fc', bg:'rgba(192,132,252,0.16)' };
+  return { tag:(ext?ext.toUpperCase().slice(0,4):'FILE'), fg:'#94a3b8', bg:'rgba(148,163,184,0.14)' };
+}
+
+function changeSort(v) { STATE.relaySort = v; localStorage.setItem('wb_relay_sort', v); renderRelay(); }
+
+async function loadRelay(sub = '', force = false) {
+  STATE.relayPath = sub;
+  const box = document.getElementById('mRelayList');
+  box.innerHTML = `<div style="color:var(--muted);text-align:center;padding:24px">Loading...</div>`;
+  const res = await api(`/api/relay/list?path=${encodeURIComponent(sub)}${force?'&refresh=1':''}`);
+  if (!res.ok || !res.enabled) { box.innerHTML = `<div style="color:var(--muted);text-align:center;padding:24px">${escHtml(res.error||'File Relay not enabled')}</div>`; return; }
+  document.getElementById('mRelayTitle').textContent = '📁 ' + (res.title || 'File Relay');
+  STATE.relayItems = res.items || [];
+  const parts = sub ? sub.split('/') : [];
+  let c = `<a href="#" onclick="loadRelay('');return false" style="color:#60a5fa;text-decoration:none;font-weight:600">Root</a>`, acc = '';
+  for (const s of parts) { acc = acc ? `${acc}/${s}` : s; const t = acc; c += ` / <a href="#" onclick="loadRelay('${escHtml(t)}');return false" style="color:var(--fg);text-decoration:none">${escHtml(s)}</a>`; }
+  document.getElementById('mRelayCrumb').innerHTML = c;
+  renderRelay();
+}
+
+function renderRelay() {
+  document.getElementById('mRelaySort').value = STATE.relaySort;
+  const q = (document.getElementById('mRelaySearch').value || '').trim().toLowerCase();
+  const col = new Intl.Collator(undefined, { numeric:true, sensitivity:'base' });
+  const arr = STATE.relayItems.filter(x => !q || x.name.toLowerCase().includes(q)).sort((a,b) => {
+    const m = STATE.relaySort;
+    if (m === 'time_desc') return (b.mod_time||'').localeCompare(a.mod_time||'');
+    if (m === 'time_asc') return (a.mod_time||'').localeCompare(b.mod_time||'');
+    if (m === 'name_asc') return a.is_dir !== b.is_dir ? (a.is_dir?-1:1) : col.compare(a.name, b.name);
+    if (m === 'name_desc') return a.is_dir !== b.is_dir ? (a.is_dir?-1:1) : col.compare(b.name, a.name);
+    if (m === 'type_asc') { if (a.is_dir !== b.is_dir) return a.is_dir?-1:1; const ta = fileLogo(a.name,false).tag, tb = fileLogo(b.name,false).tag; return ta !== tb ? col.compare(ta,tb) : (b.mod_time||'').localeCompare(a.mod_time||''); }
+    if (m === 'size_desc') return a.is_dir !== b.is_dir ? (a.is_dir?1:-1) : (b.size||0)-(a.size||0);
+    return 0;
+  });
+  document.getElementById('mRelayList').innerHTML = arr.map(it => {
+    const lg = fileLogo(it.name, it.is_dir);
+    const enc = encodeURIComponent(it.path);
+    const badge = `<div class="ftype-tile" style="color:${lg.fg};background:${lg.bg};border-color:${lg.fg}40"><span>${escHtml(lg.tag)}</span></div>`;
+    if (it.is_dir) {
+      return `
+        <div class="m-card" style="display:flex;align-items:center;gap:10px;padding:10px">
+          ${badge}
+          <div style="flex:1;min-width:0" onclick="loadRelay('${escHtml(it.path)}')">
+            <div style="color:#93c5fd;font-weight:650;word-break:break-all">${escHtml(it.name)}/</div>
+            <div style="color:var(--muted);font-size:11.5px;margin-top:2px">Folder · ${fmtDate(it.mod_time)}</div>
+          </div>
+          <a class="btn btn-sm" href="/api/relay/download_zip?path=${enc}">📦.zip</a>
+        </div>`;
+    }
+    return `
+      <div class="m-card" style="display:flex;align-items:center;gap:10px;padding:10px">
+        ${badge}
+        <div style="flex:1;min-width:0">
+          <div style="font-weight:600;word-break:break-all;font-size:13px">${escHtml(it.name)}</div>
+          <div style="color:var(--muted);font-size:11.5px;margin-top:2px">${fmtBytes(it.size)} · ${fmtDate(it.mod_time)}</div>
+        </div>
+        <div style="display:flex;gap:5px;flex-shrink:0">
+          ${isPrev(it.name) ? `<a class="btn btn-sm" href="/api/relay/download?path=${enc}&inline=1" target="_blank">👁</a>` : ''}
+          <a class="btn btn-primary btn-sm" href="/api/relay/download?path=${enc}" download>⬇</a>
+        </div>
+      </div>`;
+  }).join('') || `<div style="color:var(--muted);text-align:center;padding:24px">No files</div>`;
+}
+
+async function uploadFiles(inp) {
+  const files = [...(inp.files || [])]; inp.value = '';
+  if (!files.length) return;
+  const t = document.getElementById('mRelayTitle'); const orig = t.textContent;
+  for (let i = 0; i < files.length; i++) {
+    t.textContent = `⏳ Uploading (${i+1}/${files.length})...`;
+    await fetch(`/api/relay/upload?dir=${encodeURIComponent(STATE.relayPath)}&name=${encodeURIComponent(files[i].name)}`, { method:'POST', body:files[i] });
+  }
+  t.textContent = orig;
+  loadRelay(STATE.relayPath, true);
+}
+
+/* --- Boot & Polling --- */
+async function refreshMeta() {
+  try {
+    const [ag, ms] = await Promise.all([api('/api/agents'), api('/api/messages?limit=80')]);
+    STATE.nodes = ag.nodes || [];
+    STATE.agents = ag.agents || [];
+    STATE.messages = ms.messages || [];
+    for (const a of STATE.agents) if (a.color && !STATE.colors[a.agent_id]) STATE.colors[a.agent_id] = a.color;
+    document.getElementById('liveDot').style.background = 'var(--ok)';
+    if (!STATE.curAgent && STATE.agents.length) {
+      STATE.curAgent = STATE.agents[0].agent_id;
+      applyTheme();
+      pullTerm(true);
+    }
+    renderTopPills();
+    renderSessionsTab();
+    renderBoard();
+  } catch (e) {
+    document.getElementById('liveDot').style.background = 'var(--danger)';
+  }
+}
+
+document.getElementById('mKeybar').classList.toggle('collapsed', STATE.hideKeys);
+applyTheme();
+refreshMeta();
+setInterval(refreshMeta, 3500);
+setInterval(() => pullTerm(false), 1200);
+</script>
+</body>
+</html>
+"""
+
+
 def make_handler(store: BoardStore, relay: RelayManager, expected_token: str, trust_tailscale: bool = True):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -3060,7 +3991,15 @@ def make_handler(store: BoardStore, relay: RelayManager, expected_token: str, tr
             path = parsed.path
 
             try:
+                if path in ("/m", "/mobile"):
+                    return self._send_bytes(200, "text/html; charset=utf-8", MOBILE_HTML.encode("utf-8"), set_cookie)
+
                 if path == "/":
+                    view_pref = qs.get("view", [""])[0].lower()
+                    ua = self.headers.get("User-Agent", "")
+                    is_phone_ua = any(k in ua for k in ("iPhone", "Android", "Mobile")) and "iPad" not in ua
+                    if view_pref == "mobile" or (view_pref != "desktop" and is_phone_ua):
+                        return self._send_bytes(200, "text/html; charset=utf-8", MOBILE_HTML.encode("utf-8"), set_cookie)
                     return self._send_bytes(200, "text/html; charset=utf-8", WEB_HTML.encode("utf-8"), set_cookie)
 
                 if path == "/api/agents":
