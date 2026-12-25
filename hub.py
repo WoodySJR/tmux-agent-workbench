@@ -146,7 +146,7 @@ class BoardStore:
         with self.lock:
             url = self.node_rpc.get(n, "")
         if not url:
-            raise ValueError(f"节点 '{node}' 尚未上报心跳或未连接")
+            raise ValueError(f"Node '{node}' has not reported a heartbeat or is offline")
         return url
 
     def set_agent_color(self, agent_id: str, color: str):
@@ -302,7 +302,7 @@ class BoardStore:
 
         session = session.strip()
         if not session:
-            raise ValueError(f"无效的目标名称: {raw_target}")
+            raise ValueError(f"Invalid target name: {raw_target}")
 
         if node:
             node = self.normalize_node(node)
@@ -316,12 +316,12 @@ class BoardStore:
         if len(matches) > 1:
             choices = ", ".join(m["agent_id"] for m in matches)
             raise ValueError(
-                f"重名冲突：多台机器同时存在 '{session}' ({choices})，请显式指定节点，例如 {matches[0]['agent_id']}"
+                f"Ambiguous session '{session}' exists on multiple nodes ({choices}); specify node explicitly, e.g. {matches[0]['agent_id']}"
             )
 
-        avail = ", ".join(a["agent_id"] for a in online) or "当前无在线 tmux 会话"
+        avail = ", ".join(a["agent_id"] for a in online) or "none online"
         raise ValueError(
-            f"未找到在线 tmux 会话 '{session}'（如目标尚未启动，请写 '{session}@<节点名>' 预先投递）。当前在线: {avail}"
+            f"No online tmux session named '{session}' (to pre-queue for an offline session, specify '{session}@<node>'). Online: {avail}"
         )
 
     def create_message(self, payload: dict) -> dict:
@@ -332,11 +332,11 @@ class BoardStore:
 
         raw_recipient = str(payload.get("recipient", "")).strip()
         if not raw_recipient:
-            raise ValueError("缺少收件人 recipient")
+            raise ValueError("Missing recipient")
 
         kind = str(payload.get("kind", "dm")).strip().lower()
         if kind not in ("dm", "note", "broadcast"):
-            raise ValueError(f"未知消息类型 kind={kind}")
+            raise ValueError(f"Unknown message kind={kind}")
 
         if kind == "broadcast" or raw_recipient in ("*", "all", "#board", "board"):
             recipient, target_node, target_session = ("#board", "", "")
@@ -350,7 +350,7 @@ class BoardStore:
 
         body = str(payload.get("body", ""))
         if not body.strip():
-            raise ValueError("消息内容 body 不能为空")
+            raise ValueError("Message body cannot be empty")
 
         subject = str(payload.get("subject", "")).strip()
         if not subject:
@@ -395,7 +395,7 @@ class BoardStore:
                     if len(dm_unacked) >= PING_PONG_MAX:
                         status = "throttled"
                         defer_reason = (
-                            f"3分钟内 {sender} 与 {recipient} 连续自动唤醒已达 {PING_PONG_MAX} 条上限，已暂停自动敲入命令行防死循环（对方仍可 msg read 查看，或加 --force 发送）"
+                            f"Auto-wakeup circuit breaker: {sender} <-> {recipient} reached {PING_PONG_MAX} consecutive DMs in 3 min; auto-Enter paused to prevent loops (recipient can still `msg read`, or pass --force)"
                         )
 
                 cur = conn.execute(
@@ -470,7 +470,7 @@ class BoardStore:
                 )
                 row = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
             if not row:
-                raise KeyError(f"消息 #{msg_id} 不存在")
+                raise KeyError(f"Message #{msg_id} not found")
             self.version += 1
             self.cond.notify_all()
             return dict(row)
@@ -484,7 +484,7 @@ class BoardStore:
                 )
                 row = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
             if not row:
-                raise KeyError(f"消息 #{msg_id} 不存在")
+                raise KeyError(f"Message #{msg_id} not found")
             return dict(row)
 
     def mark_acked(self, msg_id: int, note: str = "", reader: str = "") -> dict:
@@ -504,7 +504,7 @@ class BoardStore:
                 )
                 row = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
             if not row:
-                raise KeyError(f"消息 #{msg_id} 不存在")
+                raise KeyError(f"Message #{msg_id} not found")
             self.version += 1
             self.cond.notify_all()
             return dict(row)
@@ -518,7 +518,7 @@ class BoardStore:
                     UPDATE messages
                     SET status = 'cancelled',
                         acked_at = ?,
-                        ack_note = CASE WHEN ? != '' THEN ? ELSE '人工取消投递' END,
+                        ack_note = CASE WHEN ? != '' THEN ? ELSE 'Cancelled manually' END,
                         defer_reason = ''
                     WHERE id = ? AND status IN ('pending', 'throttled')
                     """,
@@ -526,7 +526,7 @@ class BoardStore:
                 )
                 row = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
             if not row:
-                raise KeyError(f"消息 #{msg_id} 不存在")
+                raise KeyError(f"Message #{msg_id} not found")
             self.version += 1
             self.cond.notify_all()
             return dict(row)
@@ -536,7 +536,7 @@ class BoardStore:
             with self._connect() as conn:
                 row = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
         if not row:
-            raise KeyError(f"消息 #{msg_id} 不存在")
+            raise KeyError(f"Message #{msg_id} not found")
         return dict(row)
 
     def list_messages(
@@ -590,7 +590,7 @@ def call_node_rpc(rpc_base: str, token: str, method: str, path: str, body: dict 
         except Exception:
             return (e.code, {"ok": False, "error": raw})
     except Exception as e:
-        return (502, {"ok": False, "error": f"节点守护进程连接失败 ({rpc_base}): {e}"})
+        return (502, {"ok": False, "error": f"Failed to reach node daemon ({rpc_base}): {e}"})
 
 
 def sanitize_rel_path(rel: str) -> str:
@@ -599,7 +599,7 @@ def sanitize_rel_path(rel: str) -> str:
         return ""
     parts = [p for p in cleaned.split("/") if p and p != "."]
     if any(p == ".." for p in parts):
-        raise ValueError("非法路径")
+        raise ValueError("Invalid path")
     return "/".join(parts)
 
 
@@ -616,7 +616,7 @@ class RelayManager:
         self.enabled = bool(rcfg.get("enabled", bool(rcfg)))
         self.backend = str(rcfg.get("type", "local")).lower()
         self.root = str(rcfg.get("root", "")).strip()
-        self.title = str(rcfg.get("title", "文件中转区")).strip() or "文件中转区"
+        self.title = str(rcfg.get("title", "File Relay")).strip() or "File Relay"
         self.rclone_bin = shutil.which("rclone") or "/usr/local/bin/rclone"
         self._cache_lock = threading.Lock()
         self._cache: dict[str, tuple[float, list[dict]]] = {}
@@ -665,7 +665,7 @@ class RelayManager:
         sub = sanitize_rel_path(rel)
         full = os.path.realpath(os.path.join(base, sub))
         if full != base and not full.startswith(base + os.sep):
-            raise ValueError("非法路径越界")
+            raise ValueError("Path traversal blocked")
         return full
 
     def _fetch_and_store(self, sub: str) -> list[dict]:
@@ -679,7 +679,7 @@ class RelayManager:
                 timeout=30,
             )
             if r.returncode != 0:
-                raise RuntimeError(r.stderr.strip() or "rclone lsjson 失败")
+                raise RuntimeError(r.stderr.strip() or "rclone lsjson failed")
             raw_list = json.loads(r.stdout or "[]")
             for it in raw_list:
                 name = it.get("Name", "")
@@ -699,7 +699,7 @@ class RelayManager:
         else:
             full = self._local_target(sub)
             if not os.path.isdir(full):
-                raise ValueError("目录不存在")
+                raise ValueError("Directory not found")
             for name in os.listdir(full):
                 if name.startswith("."):
                     continue
@@ -766,7 +766,7 @@ class RelayManager:
         """Return (filename, mime_type, file_like_or_popen, cleanup_fn)."""
         sub = sanitize_rel_path(rel)
         if not sub:
-            raise ValueError("缺少文件路径")
+            raise ValueError("Missing file path")
         filename = os.path.basename(sub)
         mime = mimetypes.guess_type(filename)[0] or "application/octet-stream"
         if filename.endswith(".md"):
@@ -783,7 +783,7 @@ class RelayManager:
         else:
             full = self._local_target(sub)
             if not os.path.isfile(full):
-                raise KeyError("文件不存在")
+                raise KeyError("File not found")
             fh = open(full, "rb")
             return (filename, mime, fh, fh.close)
 
@@ -805,11 +805,11 @@ class RelayManager:
                     timeout=120,
                 )
                 if r.returncode != 0:
-                    raise RuntimeError(r.stderr.strip() or "rclone copy 失败")
+                    raise RuntimeError(r.stderr.strip() or "rclone copy failed")
             else:
                 src_dir = self._local_target(sub)
                 if not os.path.isdir(src_dir):
-                    raise KeyError("目录不存在")
+                    raise KeyError("Directory not found")
                 stage_dir = src_dir
 
             zip_path = os.path.join(tmp_dir, f"{folder_name}.zip")
@@ -827,7 +827,7 @@ class RelayManager:
     def save_upload(self, rel_dir: str, filename: str, stream, length: int):
         safe_name = os.path.basename(filename.replace("\\", "/")).strip()
         if not safe_name or safe_name in (".", ".."):
-            raise ValueError("无效文件名")
+            raise ValueError("Invalid filename")
         rel_full = f"{sanitize_rel_path(rel_dir)}/{safe_name}".strip("/")
 
         if self.backend == "rclone":
@@ -848,7 +848,7 @@ class RelayManager:
             err = proc.stderr.read().decode("utf-8", errors="replace")
             rc = proc.wait(timeout=60)
             if rc != 0:
-                raise RuntimeError(err.strip() or "rclone 上传失败")
+                raise RuntimeError(err.strip() or "rclone upload failed")
         else:
             full = self._local_target(rel_full)
             os.makedirs(os.path.dirname(full), exist_ok=True)
@@ -865,11 +865,11 @@ class RelayManager:
 
 
 WEB_HTML = r"""<!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
-<title>Tmux Agent 多窗口总控工作台</title>
+<title>Tmux Agent Workbench</title>
 <style>
   :root {
     color-scheme: dark;
@@ -999,7 +999,7 @@ WEB_HTML = r"""<!doctype html>
     border-top: 3px solid var(--win-color);
     border-radius: 10px;
     box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
-    overflow: hidden; min-width: 330px; min-height: 240px;
+    overflow: hidden; min-width: 260px; min-height: 190px;
   }
   .fwin.focused {
     border-color: var(--win-color);
@@ -1012,10 +1012,10 @@ WEB_HTML = r"""<!doctype html>
   }
 
   .win-titlebar {
-    height: 34px; min-height: 34px; padding: 0 8px 0 10px;
+    height: 30px; min-height: 30px; padding: 0 6px 0 8px;
     background: linear-gradient(90deg, color-mix(in srgb, var(--win-color) 22%, #131b29) 0%, #131b29 75%);
     border-bottom: 1px solid color-mix(in srgb, var(--win-color) 30%, var(--bd));
-    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    display: flex; align-items: center; justify-content: space-between; gap: 4px;
     cursor: grab; user-select: none; position: relative;
   }
   .fwin.focused .win-titlebar {
@@ -1036,12 +1036,20 @@ WEB_HTML = r"""<!doctype html>
   }
   .color-dot-btn:hover { transform: scale(1.15); }
   .color-popover {
-    position: absolute; top: 34px; left: 10px; z-index: 60;
+    position: absolute; top: 31px; left: 8px; z-index: 60;
     background: #0f1623; border: 1px solid var(--bd); border-radius: 8px;
     padding: 6px 8px; display: none; gap: 6px; align-items: center;
     box-shadow: 0 8px 24px rgba(0,0,0,0.65);
   }
   .color-popover.open { display: flex; }
+  .win-menu-pop {
+    position: absolute; top: 31px; right: 6px; z-index: 60;
+    background: #0f1623; border: 1px solid var(--bd); border-radius: 8px;
+    padding: 8px 10px; display: none; flex-direction: column; gap: 7px; min-width: 185px;
+    box-shadow: 0 10px 28px rgba(0,0,0,0.72); font-size: 11.5px; cursor: default;
+  }
+  .win-menu-pop.open { display: flex; }
+  .win-menu-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
   .swatch {
     width: 18px; height: 18px; border-radius: 50%; cursor: pointer;
     border: 2px solid rgba(255,255,255,0.25); transition: transform 0.1s;
@@ -1104,20 +1112,25 @@ WEB_HTML = r"""<!doctype html>
   }
 
   .scroll-jump {
-    position: absolute; right: 14px; bottom: 98px; z-index: 8;
+    position: absolute; right: 12px; bottom: 52px; z-index: 8;
     background: rgba(37, 99, 235, 0.92); color: #fff; border: 1px solid #60a5fa;
-    border-radius: 99px; padding: 3px 11px; font-size: 11.5px; cursor: pointer;
+    border-radius: 99px; padding: 2px 10px; font-size: 11px; cursor: pointer;
     box-shadow: 0 4px 12px rgba(0,0,0,0.45); display: none;
   }
 
+  /* Single-line non-wrapping collapsible shortcut strip (never bloats narrow windows!) */
   .key-bar {
-    padding: 4px 8px; background: var(--sidebar); border-top: 1px solid var(--bd);
-    display: flex; align-items: center; justify-content: space-between; gap: 4px; flex-wrap: wrap;
+    height: 27px; min-height: 27px; padding: 0 6px;
+    background: var(--sidebar); border-top: 1px solid var(--bd);
+    display: flex; align-items: center; gap: 4px;
+    flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
   }
-  .key-group { display: flex; gap: 3px; flex-wrap: wrap; align-items: center; }
+  .key-bar::-webkit-scrollbar { display: none; }
+  .key-bar.collapsed { display: none !important; }
   .kbtn {
     background: #161f30; border: 1px solid #2a3954; color: #cbd5e1; border-radius: 4px;
-    padding: 2px 6px; font-size: 11px; font-family: ui-monospace, monospace; cursor: pointer;
+    padding: 1px 6px; height: 20px; font-size: 10.8px; font-family: ui-monospace, monospace;
+    cursor: pointer; flex-shrink: 0; white-space: nowrap; display: inline-flex; align-items: center;
   }
   .kbtn:hover { background: #22304a; border-color: var(--acc); color: #fff; }
   .kbtn-warn { color: #fca5a5; border-color: rgba(239,68,68,0.35); }
@@ -1125,18 +1138,21 @@ WEB_HTML = r"""<!doctype html>
   .kbtn-gold:hover { background: rgba(245,158,11,0.26); color: #fff; }
   .kbtn-ok { color: #86efac; border-color: rgba(34,197,94,0.38); }
 
+  /* Ultra-compact single-row chat dock */
   .chat-dock {
-    padding: 6px 8px 7px; background: var(--panel); border-top: 1px solid var(--bd);
-    display: flex; gap: 6px; align-items: flex-end;
+    padding: 4px 6px; background: var(--panel); border-top: 1px solid var(--bd);
+    display: flex; gap: 4px; align-items: flex-end;
   }
   .chat-input {
-    flex: 1; background: #060a10; border: 1px solid var(--bd); border-radius: 7px;
-    padding: 6px 9px; min-height: 38px; max-height: 150px; resize: vertical;
-    font: 12.5px/1.42 ui-monospace, SFMono-Regular, Menlo, "PingFang SC", monospace;
+    flex: 1; min-width: 0; background: #060a10; border: 1px solid var(--bd); border-radius: 6px;
+    padding: 4px 8px; min-height: 28px; height: 28px; max-height: 130px; resize: vertical;
+    font: 12px/1.38 ui-monospace, SFMono-Regular, Menlo, "PingFang SC", monospace;
   }
   .chat-input:focus { outline: none; border-color: var(--win-color); }
-  .send-stack { display: flex; flex-direction: column; gap: 4px; }
-  .send-row { display: flex; gap: 4px; }
+  .dock-btn {
+    height: 28px; padding: 0 7px; border-radius: 6px; font-size: 11.5px; flex-shrink: 0;
+    display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+  }
 
   /* 8-Way Resize Handles */
   .rh { position: absolute; z-index: 15; }
@@ -1179,6 +1195,13 @@ WEB_HTML = r"""<!doctype html>
     white-space: pre-wrap; word-break: break-word; font: 11.8px/1.42 ui-monospace, monospace;
   }
   .pill { padding: 1px 6px; border-radius: 99px; font-size: 10.5px; font-weight: 600; border: 1px solid var(--bd); }
+  .ftype-tile {
+    width: 34px; height: 34px; min-width: 34px; border-radius: 8px;
+    display: inline-flex; flex-direction: column; align-items: center; justify-content: center;
+    font: 800 9.5px/1 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 0.02em;
+    border: 1px solid rgba(255,255,255,0.14); user-select: none;
+  }
+  .ftype-tile svg { width: 14px; height: 14px; margin-bottom: 2px; }
   .p-idle, .p-delivered { color: #60a5fa; border-color: rgba(96,165,250,0.4); background: rgba(96,165,250,0.1); }
   .p-pending, .p-busy { color: var(--warn); border-color: rgba(245,158,11,0.4); background: rgba(245,158,11,0.1); }
   .p-acked { color: var(--muted); }
@@ -1208,36 +1231,36 @@ WEB_HTML = r"""<!doctype html>
     <div class="sb-head">
       <div class="brand">
         <span class="live-dot" id="liveDot"></span>
-        <span>Agent 多窗口工作台</span>
+        <span>Tmux Agent Workbench</span>
       </div>
-      <button class="btn btn-primary btn-sm" onclick="openNewModal()">+ 新建</button>
+      <button class="btn btn-primary btn-sm" onclick="openNewModal()">+ New</button>
     </div>
     <div class="sb-tools">
-      <input class="sb-search" id="sessFilter" placeholder="筛选窗口名 / 机器 / 进程..." oninput="renderSidebar()">
+      <input class="sb-search" id="sessFilter" placeholder="Filter session / node / CLI..." oninput="renderSidebar()">
     </div>
     <div class="sb-list" id="sidebarNodes"></div>
     <div class="sb-foot">
-      <div>• 点标题栏左侧 <b>彩色圆点</b> 自定义窗口配色</div>
-      <div>• 输入框 <b>Enter</b> 发送，<b>⌥M / Alt+M</b> 立即插队 (Send Now)</div>
-      <div>• 点击黑色终端区可直接用物理键盘按键操控 TUI</div>
+      <div>• Click the <b>color dot</b> on any titlebar to theme a window</div>
+      <div>• <b>Enter</b> to send, <b>⌥M / Alt+M</b> for mid-turn Send Now</div>
+      <div>• Click terminal canvas to activate direct keyboard passthrough</div>
     </div>
   </aside>
 
   <!-- Main Multi-Window Desktop -->
   <div class="main-area">
     <div class="top-bar">
-      <button class="btn btn-sm" onclick="toggleSidebar()" title="展开/收起左侧导航栏">☰ 侧栏</button>
+      <button class="btn btn-sm" onclick="toggleSidebar()" title="Toggle left sidebar">☰ Sidebar</button>
       <div class="taskbar" id="taskbar"></div>
       <div style="display:flex;gap:5px;align-items:center;flex-shrink:0">
-        <button class="btn btn-sm" onclick="tileWindows()" title="把所有打开的窗口自动网格平铺">⊞ 智能平铺</button>
-        <button class="btn btn-sm" onclick="cascadeWindows()" title="阶梯层叠排列所有窗口">❐ 层叠</button>
-        <select id="pollIntervalSel" class="btn btn-sm" onchange="restartTermPoll()" title="终端画面同步频率">
-          <option value="1000">实时 1s</option>
-          <option value="2000">刷新 2s</option>
-          <option value="0">暂停刷新</option>
+        <button class="btn btn-sm" onclick="tileWindows()" title="Auto-tile all open windows in a grid">⊞ Tile</button>
+        <button class="btn btn-sm" onclick="cascadeWindows()" title="Cascade open windows">❐ Cascade</button>
+        <select id="pollIntervalSel" class="btn btn-sm" onchange="restartTermPoll()" title="Live terminal refresh interval">
+          <option value="1000">Live 1s</option>
+          <option value="2000">Poll 2s</option>
+          <option value="0">Paused</option>
         </select>
-        <button class="btn btn-sm" id="btnRelay" onclick="switchDrawer('relay')">📁 中转区</button>
-        <button class="btn btn-sm" id="btnDrawer" onclick="switchDrawer('board')">💬 留言板 <span id="pendingBadge"></span></button>
+        <button class="btn btn-sm" id="btnRelay" onclick="switchDrawer('relay')">📁 Relay</button>
+        <button class="btn btn-sm" id="btnDrawer" onclick="switchDrawer('board')">💬 Board <span id="pendingBadge"></span></button>
       </div>
     </div>
 
@@ -1245,10 +1268,10 @@ WEB_HTML = r"""<!doctype html>
       <div class="desktop-canvas" id="canvas">
         <div class="snap-ghost" id="snapGhost"></div>
         <div class="canvas-hint" id="canvasHint">
-          <div style="font-size:16px;font-weight:650;color:var(--fg);margin-bottom:8px">跨机器多窗口自由工作台</div>
+          <div style="font-size:16px;font-weight:650;color:var(--fg);margin-bottom:8px">Multi-Machine Tmux Agent Workbench</div>
           <div style="max-width:480px;line-height:1.65">
-            点击左侧任意机器的 tmux 会话即可在画布同时弹出多个 Agent 窗口。<br>
-            支持<b>自由拖拽</b>、<b>八方向缩放</b>、<b>每个窗口独立配色</b>、<b>Send Now (⌥M / Alt+M)</b> 与<b>终端物理键盘直通</b>。
+            Click any tmux session in the sidebar to open multiple floating agent terminals simultaneously.<br>
+            Supports <b>free drag</b>, <b>8-way resize</b>, <b>edge snap</b>, <b>per-window color themes</b>, <b>Send Now (⌥M / Alt+M)</b>, and <b>direct keyboard passthrough</b>.
           </div>
         </div>
       </div>
@@ -1258,13 +1281,13 @@ WEB_HTML = r"""<!doctype html>
         <!-- Pane A: Message Board -->
         <div id="paneBoard" style="display:flex;flex-direction:column;flex:1;min-height:0">
           <div class="bd-head">
-            <strong style="font-size:13px">💬 Agent 跨机留言流</strong>
+            <strong style="font-size:13px">💬 Agent Message Stream</strong>
             <div style="display:flex;gap:4px">
               <select id="boardFilter" class="btn btn-sm" onchange="renderBoard()">
-                <option value="all">全部动态</option>
-                <option value="focused">仅焦点窗口</option>
-                <option value="queue">待投递队列</option>
-                <option value="board">公共板 #board</option>
+                <option value="all">All Activity</option>
+                <option value="focused">Focused Window</option>
+                <option value="queue">Pending Queue</option>
+                <option value="board">#board Broadcasts</option>
               </select>
               <button class="btn btn-sm" onclick="refreshMeta()">↻</button>
             </div>
@@ -1272,11 +1295,11 @@ WEB_HTML = r"""<!doctype html>
           <form style="padding:8px 10px;border-bottom:1px solid var(--bd);background:var(--panel)" onsubmit="postBoardQuick(event)">
             <div style="display:flex;gap:5px;margin-bottom:5px">
               <select id="quickTarget" style="flex:1;background:#070b11;border:1px solid var(--bd);border-radius:6px;padding:3px 6px;font-size:11.5px">
-                <option value="#board">#board (公共公告 · 不敲回车)</option>
+                <option value="#board">#board (Broadcast · no Enter wakeup)</option>
               </select>
-              <button type="submit" class="btn btn-primary btn-sm">发送</button>
+              <button type="submit" class="btn btn-primary btn-sm">Send</button>
             </div>
-            <input id="quickBody" placeholder="发公共看板或向忙碌 Agent 排队留言..." style="width:100%;background:#070b11;border:1px solid var(--bd);border-radius:6px;padding:5px 8px;font-size:12px" required>
+            <input id="quickBody" placeholder="Broadcast to #board or queue a DM for a busy agent..." style="width:100%;background:#070b11;border:1px solid var(--bd);border-radius:6px;padding:5px 8px;font-size:12px" required>
           </form>
           <div class="bd-feed" id="boardFeed"></div>
         </div>
@@ -1284,18 +1307,28 @@ WEB_HTML = r"""<!doctype html>
         <!-- Pane B: File Relay Browser & Downloader -->
         <div id="paneRelay" style="display:none;flex-direction:column;flex:1;min-height:0">
           <div class="bd-head">
-            <strong style="font-size:13px" id="relayTitle">📁 文件中转区</strong>
+            <strong style="font-size:13px" id="relayTitle">📁 File Relay</strong>
             <div style="display:flex;gap:4px">
               <label class="btn btn-primary btn-sm" style="cursor:pointer">
-                ⬆ 上传
+                ⬆ Upload
                 <input type="file" id="relayUploadInput" multiple style="display:none" onchange="uploadRelayFiles(this)">
               </label>
-              <button class="btn btn-sm" onclick="loadRelay(STATE.relayPath, true)" title="强制从网盘拉取最新文件列表">↻</button>
+              <button class="btn btn-sm" onclick="loadRelay(STATE.relayPath, true)" title="Force refresh directory listing from remote">↻</button>
             </div>
           </div>
           <div style="padding:7px 10px;border-bottom:1px solid var(--bd);background:var(--panel);display:flex;flex-direction:column;gap:6px">
             <div id="relayCrumb" style="font-size:11.5px;color:var(--muted);display:flex;align-items:center;gap:4px;flex-wrap:wrap"></div>
-            <input id="relaySearch" placeholder="搜索中转区文件名..." oninput="renderRelay()" style="width:100%;background:#070b11;border:1px solid var(--bd);border-radius:6px;padding:5px 8px;font-size:12px">
+            <div style="display:flex;gap:5px;align-items:center">
+              <input id="relaySearch" placeholder="Filter files..." oninput="renderRelay()" style="flex:1;min-width:0;background:#070b11;border:1px solid var(--bd);border-radius:6px;padding:5px 8px;font-size:12px">
+              <select id="relaySort" class="btn btn-sm" onchange="changeRelaySort(this.value)" title="Sort files" style="height:28px">
+                <option value="time_desc">Time ↓ Newest</option>
+                <option value="time_asc">Time ↑ Oldest</option>
+                <option value="name_asc">Name A → Z</option>
+                <option value="name_desc">Name Z → A</option>
+                <option value="type_asc">By Type</option>
+                <option value="size_desc">Size ↓ Largest</option>
+              </select>
+            </div>
           </div>
           <div class="bd-feed" id="relayFeed"></div>
         </div>
@@ -1307,32 +1340,32 @@ WEB_HTML = r"""<!doctype html>
 <!-- New tmux session modal -->
 <div class="modal-mask" id="newModal" onclick="if(event.target===this)closeNewModal()">
   <div class="modal-card">
-    <h3 style="margin:0 0 14px;font-size:15.5px">新建 Agent 窗口 (tmux)</h3>
+    <h3 style="margin:0 0 14px;font-size:15.5px">New Agent Window (tmux)</h3>
     <form onsubmit="createNewSession(event)">
       <div class="form-row">
-        <label>选择目标机器</label>
+        <label>Target Machine</label>
         <select id="newNode"></select>
       </div>
       <div class="form-row">
-        <label>tmux 窗口名称（同时作为该 Agent 的通信名字）</label>
-        <input id="newSessName" placeholder="例如: paper_rev 或 exp_v2" pattern="[A-Za-z0-9_.-]{1,40}" required>
+        <label>tmux Session Name (also used as agent messaging address)</label>
+        <input id="newSessName" placeholder="e.g. backend_api or exp_v2" pattern="[A-Za-z0-9_.-]{1,40}" required>
       </div>
       <div class="form-row">
-        <label>启动 Agent 类型</label>
+        <label>Startup CLI</label>
         <select id="newAgentType">
           <option value="agy">Antigravity (agy --dangerously-skip-permissions)</option>
           <option value="claude">Claude Code (claude)</option>
           <option value="codex">Codex CLI (codex)</option>
-          <option value="bash">纯 Shell 终端 (bash / zsh)</option>
+          <option value="bash">Plain Shell (bash / zsh)</option>
         </select>
       </div>
       <div class="form-row">
-        <label>工作目录 (可选)</label>
-        <input id="newCwd" value="~" placeholder="~ 或 ~/项目目录">
+        <label>Working Directory (optional)</label>
+        <input id="newCwd" value="~" placeholder="~ or ~/workspace/project">
       </div>
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px">
-        <button type="button" class="btn" onclick="closeNewModal()">取消</button>
-        <button type="submit" class="btn btn-primary" id="btnCreateSess">立即创建并弹出窗口</button>
+        <button type="button" class="btn" onclick="closeNewModal()">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="btnCreateSess">Create & Open Window</button>
       </div>
     </form>
   </div>
@@ -1341,14 +1374,14 @@ WEB_HTML = r"""<!doctype html>
 <script>
 /* --- Palette for Per-Window Color Customization --- */
 const PALETTE = [
-  { hex: '#3b82f6', name: '深海蓝' },
-  { hex: '#10b981', name: '翡翠绿' },
-  { hex: '#a855f7', name: '星云紫' },
-  { hex: '#f59e0b', name: '琥珀橙' },
-  { hex: '#f43f5e', name: '珊瑚红' },
-  { hex: '#06b6d4', name: '极光青' },
-  { hex: '#ec4899', name: '霓虹粉' },
-  { hex: '#84cc16', name: '青柠绿' },
+  { hex: '#3b82f6', name: 'Ocean Blue' },
+  { hex: '#10b981', name: 'Emerald' },
+  { hex: '#a855f7', name: 'Violet' },
+  { hex: '#f59e0b', name: 'Amber' },
+  { hex: '#f43f5e', name: 'Rose' },
+  { hex: '#06b6d4', name: 'Cyan' },
+  { hex: '#ec4899', name: 'Pink' },
+  { hex: '#84cc16', name: 'Lime' },
 ];
 
 function hashColor(aid) {
@@ -1429,8 +1462,8 @@ function ansiToHtml(raw) {
 
 /* --- State --- */
 const STATE_NAMES = {
-  idle: '空闲', busy: '运行中', typing: '输入中', confirm_wait: '等确认', non_agent: 'Shell',
-  pending: '待投递', delivered: '已送达', posted: '公告', acked: '已结单', throttled: '限流', cancelled: '已取消'
+  idle: 'idle', busy: 'busy', typing: 'typing', confirm_wait: 'confirm', non_agent: 'shell',
+  pending: 'pending', delivered: 'delivered', posted: 'posted', acked: 'acked', throttled: 'throttled', cancelled: 'cancelled'
 };
 
 let savedWins = {}, savedColors = {};
@@ -1450,6 +1483,7 @@ const STATE = {
   drawerTab: localStorage.getItem('wb_drawer_tab') || 'board',
   relayPath: '',
   relayItems: [],
+  relaySort: localStorage.getItem('wb_relay_sort') || 'time_desc',
   relayLoading: false,
   transcripts: {},
   transcriptOpen: {},
@@ -1529,7 +1563,8 @@ function openWindow(aid) {
       maximized: false,
       pane: '',
       lines: 300,
-      mode: 'direct'
+      mode: 'direct',
+      hideKeys: true
     };
     STATE.windows[aid] = win;
   } else {
@@ -1686,8 +1721,8 @@ function applyWindowGeometry(aid) {
   el.classList.toggle('maximized', !!win.maximized);
   el.style.left = Math.max(0, Math.round(win.x)) + 'px';
   el.style.top = Math.max(0, Math.round(win.y)) + 'px';
-  el.style.width = Math.max(330, Math.round(win.w)) + 'px';
-  el.style.height = Math.max(240, Math.round(win.h)) + 'px';
+  el.style.width = Math.max(260, Math.round(win.w)) + 'px';
+  el.style.height = Math.max(190, Math.round(win.h)) + 'px';
   el.style.zIndex = String(win.z || 10);
   updateCanvasHint();
 }
@@ -1713,6 +1748,7 @@ function ensureWindowDOM(aid) {
   const a = getAgent(aid);
   const lines = win.lines || 300;
   const mode = win.mode || 'direct';
+  const isHidden = (win.hideKeys !== false);
   STATE.pinnedBottom[aid] = true;
 
   const el = document.createElement('div');
@@ -1739,117 +1775,126 @@ function ensureWindowDOM(aid) {
 
     <div class="win-titlebar" id="tb-${k}">
       <div class="win-title-left">
-        <button type="button" class="color-dot-btn" title="点击设置此窗口专属颜色"
+        <button type="button" class="color-dot-btn" title="Pick a custom theme color for this window"
           onpointerdown="event.stopPropagation()"
           onclick="toggleColorPop(event, '${k}')"></button>
         <span class="win-id-tag">${escHtml(aid)}</span>
-        <span class="pill p-idle" id="pill-${k}">${escHtml(a ? (a.cmd + ' · ' + (STATE_NAMES[a.state]||a.state)) : '连接中')}</span>
+        <span class="pill p-idle" id="pill-${k}">${escHtml(a ? (a.cmd + ' · ' + (STATE_NAMES[a.state]||a.state)) : 'connecting')}</span>
         <span class="win-cwd" id="cwd-${k}" title="${escHtml(a?.cwd || '')}">${escHtml(a?.cwd || '')}</span>
       </div>
       <div class="color-popover" id="cpop-${k}" onpointerdown="event.stopPropagation()">${swatchesHtml}</div>
+      <div class="win-menu-pop" id="wmenu-${k}" onpointerdown="event.stopPropagation()" onclick="event.stopPropagation()">
+        <div class="win-menu-row" id="panerow-${k}" style="display:none">
+          <span>Active Pane</span>
+          <select class="kbtn" id="panesel-${k}" onchange="changeWinPane('${escHtml(aid)}', this.value)"></select>
+        </div>
+        <div class="win-menu-row">
+          <span>Virtual Rows</span>
+          <select class="kbtn" onchange="resizeWinPty('${escHtml(aid)}', this.value)">
+            <option value="">Select...</option>
+            <option value="120">120 rows</option>
+            <option value="180">180 rows</option>
+            <option value="60">60 rows</option>
+            <option value="auto">Auto fit</option>
+          </select>
+        </div>
+        <div class="win-menu-row">
+          <span>Scrollback</span>
+          <select class="kbtn" onchange="changeWinLines('${escHtml(aid)}', this.value)">
+            <option value="300" ${lines==300?'selected':''}>300 lines</option>
+            <option value="800" ${lines==800?'selected':''}>800 lines</option>
+            <option value="2000" ${lines==2000?'selected':''}>2000 lines</option>
+          </select>
+        </div>
+        <div class="win-menu-row">
+          <span>Snap Half</span>
+          <div style="display:flex;gap:4px">
+            <button type="button" class="kbtn" onclick="snapWindowHalf(event, '${escHtml(aid)}', 'left')">◧ Left</button>
+            <button type="button" class="kbtn" onclick="snapWindowHalf(event, '${escHtml(aid)}', 'right')">◨ Right</button>
+          </div>
+        </div>
+      </div>
       <div class="win-ctrls" onpointerdown="event.stopPropagation()">
-        <button type="button" class="kbtn" id="trbtn-${k}" onclick="toggleTranscript('${escHtml(aid)}')" title="查看从第 1 条至今的完整历史对话记录（不受 Claude 全屏 alt-screen 行数限制）">📜完整记录</button>
-        <select class="kbtn" id="panesel-${k}" style="display:none;padding:1px 4px" onchange="changeWinPane('${escHtml(aid)}', this.value)"></select>
-        <select class="kbtn" style="padding:1px 4px" onchange="resizeWinPty('${escHtml(aid)}', this.value)" title="调整远端 tmux 虚拟终端画布高度（解决 Claude 全屏模式被小终端锁死在 29 行的问题）">
-          <option value="">画布高▾</option>
-          <option value="120">高 120行</option>
-          <option value="180">高 180行</option>
-          <option value="60">高 60行</option>
-          <option value="auto">自适应终端</option>
-        </select>
-        <select class="kbtn" style="padding:1px 4px" onchange="changeWinLines('${escHtml(aid)}', this.value)" title="tmux 缓冲区回滚行数">
-          <option value="300" ${lines==300?'selected':''}>300行</option>
-          <option value="800" ${lines==800?'selected':''}>800行</option>
-          <option value="2000" ${lines==2000?'selected':''}>2000行</option>
-        </select>
-        <button type="button" class="wctl" title="磁吸左半屏" onclick="snapWindowHalf(event, '${escHtml(aid)}', 'left')">◧</button>
-        <button type="button" class="wctl" title="磁吸右半屏" onclick="snapWindowHalf(event, '${escHtml(aid)}', 'right')">◨</button>
-        <button type="button" class="wctl" title="最小化到顶部栏" onclick="toggleMinimize(event, '${escHtml(aid)}')">—</button>
-        <button type="button" class="wctl" title="最大化 / 还原" onclick="toggleMaximize(event, '${escHtml(aid)}')">□</button>
-        <button type="button" class="wctl wctl-close" title="关闭窗口 (不关闭后台 tmux)" onclick="closeWindow(event, '${escHtml(aid)}')">✕</button>
+        <button type="button" class="wctl" id="trbtn-${k}" onclick="toggleTranscript('${escHtml(aid)}')" title="Toggle full conversation transcript from turn #1">📜</button>
+        <button type="button" class="wctl" onclick="toggleWinMenu(event, '${k}')" title="Virtual PTY height, scrollback lines & half-screen snap">⋯</button>
+        <button type="button" class="wctl" title="Minimize to top taskbar" onclick="toggleMinimize(event, '${escHtml(aid)}')">—</button>
+        <button type="button" class="wctl" title="Maximize / Restore" onclick="toggleMaximize(event, '${escHtml(aid)}')">□</button>
+        <button type="button" class="wctl wctl-close" title="Close window (keeps tmux session running)" onclick="closeWindow(event, '${escHtml(aid)}')">✕</button>
       </div>
     </div>
 
     <div class="win-body">
       <pre class="term-screen" id="scr-${k}" tabindex="0" onkeydown="onTermDirectKey(event, '${escHtml(aid)}')"></pre>
-      <span class="kbd-badge">⌨ 键盘直通已激活 (直接按键操控终端)</span>
-      <button type="button" class="scroll-jump" id="jmp-${k}" onclick="scrollWinBottom('${escHtml(aid)}', true)">↓ 回到底部</button>
+      <span class="kbd-badge">⌨ Direct Keyboard Active</span>
+      <button type="button" class="scroll-jump" id="jmp-${k}" onclick="scrollWinBottom('${escHtml(aid)}', true)">↓ Bottom</button>
 
       <div class="transcript-panel" id="trp-${k}">
         <div class="tr-toolbar">
-          <span id="trinfo-${k}" style="color:var(--muted)">读取中...</span>
-          <div style="display:flex;gap:5px;align-items:center">
-            <input id="trq-${k}" placeholder="搜索对话内容..." oninput="renderTranscriptList('${escHtml(aid)}')"
-              style="background:#060a10;border:1px solid var(--bd);border-radius:5px;padding:2px 7px;font-size:11.5px;width:140px">
-            <button type="button" class="kbtn" onclick="loadTranscript('${escHtml(aid)}')">↻ 刷新</button>
-            <button type="button" class="kbtn" onclick="scrollTrBottom('${escHtml(aid)}')">↓ 最新</button>
-            <button type="button" class="kbtn kbtn-gold" onclick="toggleTranscript('${escHtml(aid)}')">🖥 返回实时终端</button>
+          <span id="trinfo-${k}" style="color:var(--muted)">Loading...</span>
+          <div style="display:flex;gap:4px;align-items:center">
+            <input id="trq-${k}" placeholder="Search transcript..." oninput="renderTranscriptList('${escHtml(aid)}')"
+              style="background:#060a10;border:1px solid var(--bd);border-radius:5px;padding:2px 6px;font-size:11px;width:110px">
+            <button type="button" class="kbtn" onclick="loadTranscript('${escHtml(aid)}')">↻</button>
+            <button type="button" class="kbtn" onclick="scrollTrBottom('${escHtml(aid)}')">↓</button>
+            <button type="button" class="kbtn kbtn-gold" onclick="toggleTranscript('${escHtml(aid)}')">🖥 Live PTY</button>
           </div>
         </div>
         <div class="tr-list" id="trlist-${k}"></div>
       </div>
 
-      <div class="key-bar">
-        <div class="key-group">
-          <button type="button" class="kbtn kbtn-warn" onclick="sendWinKey('${escHtml(aid)}', 'esc')" title="Esc: 中断生成 / 关闭面板">Esc</button>
-          <button type="button" class="kbtn kbtn-gold" onclick="triggerSendNow('${escHtml(aid)}')" title="agy Send Now (Alt+M / ⌥M): 无需等本轮结束，当前工具步完成后立即插队发送">⚡Send Now</button>
-          <button type="button" class="kbtn" onclick="sendSlashCmd('${escHtml(aid)}', '/model')" title="发送 /model 打开模型选择器，并激活键盘 ↑/↓/Enter 选择">🤖Model</button>
-          <button type="button" class="kbtn" onclick="sendSlashCmd('${escHtml(aid)}', '/usage')" title="发送 /usage 查看当前套餐配额与用量">📊Usage</button>
-          <button type="button" class="kbtn" onclick="sendWinKey('${escHtml(aid)}', 'stab')" title="Shift+Tab: 切换 default / auto / plan 模式">S+Tab</button>
-          <button type="button" class="kbtn" onclick="sendWinKey('${escHtml(aid)}', 'ctrlo')" title="Ctrl+O: 展开/折叠工具调用详情">^O展开</button>
-          <button type="button" class="kbtn" onclick="sendWinKey('${escHtml(aid)}', 'pgup')" title="向上翻页 (适合 Claude 全屏模式看上文)">PgUp</button>
-          <button type="button" class="kbtn" onclick="sendWinKey('${escHtml(aid)}', 'pgdn')" title="向下翻页">PgDn</button>
-          <button type="button" class="kbtn kbtn-ok" onclick="sendWinKey('${escHtml(aid)}', 'y')" title="确认弹窗同意 (y)">y</button>
-          <button type="button" class="kbtn kbtn-warn" onclick="sendWinKey('${escHtml(aid)}', 'n')" title="确认弹窗拒绝 (n)">n</button>
-          <button type="button" class="kbtn" onclick="sendWinKey('${escHtml(aid)}', 'up')">↑</button>
-          <button type="button" class="kbtn" onclick="sendWinKey('${escHtml(aid)}', 'down')">↓</button>
-          <button type="button" class="kbtn" onclick="sendWinKey('${escHtml(aid)}', 'enter')">↵</button>
-          <select class="kbtn" onchange="runMoreKey('${escHtml(aid)}', this)" title="更多斜杠命令与终端快捷键">
-            <option value="">更多 ▾</option>
-            <optgroup label="常用命令">
-              <option value="cmd:/effort">/effort (推理思考强度)</option>
-              <option value="cmd:/context">/context (上下文窗口占用)</option>
-              <option value="cmd:/compact">/compact (压缩上下文)</option>
-              <option value="cmd:/diff">/diff (查看代码改动)</option>
-              <option value="cmd:/tasks">/tasks (后台任务列表)</option>
-              <option value="cmd:/resume">/resume (切换历史会话)</option>
-              <option value="cmd:/help">/help (命令帮助)</option>
-            </optgroup>
-            <optgroup label="终端快捷键">
-              <option value="tab">Tab (自动补全)</option>
-              <option value="esc2">Esc×2 (历史回退/Transcript)</option>
-              <option value="ctrlr">Ctrl+R (agy 审阅 Artifact)</option>
-              <option value="ctrlk">Ctrl+K (agy 批准子代理)</option>
-              <option value="altj">Alt+J (agy 跳到待审子代理)</option>
-              <option value="alts">Alt+S (agy Swarm 面板)</option>
-              <option value="shifta">Shift+A (批准全部 Artifact)</option>
-              <option value="pgup">PgUp (上翻页)</option>
-              <option value="pgdn">PgDn (下翻页)</option>
-              <option value="ctrll">Ctrl+L (重绘屏幕)</option>
-              <option value="ctrlc">Ctrl+C (强中断)</option>
-              <option value="qmark">? (快捷键面板)</option>
-            </optgroup>
-          </select>
-        </div>
-        <select class="kbtn" id="collab-${k}" onchange="insertCollab('${escHtml(aid)}', this)" style="max-width:122px">
-          <option value="">@ 跨Agent协作</option>
+      <div class="key-bar ${isHidden ? 'collapsed' : ''}" id="kbar-${k}" title="Scroll horizontally for more shortcuts">
+        <button type="button" class="kbtn kbtn-warn" onclick="sendWinKey('${escHtml(aid)}', 'esc')" title="Esc: interrupt or close panel">Esc</button>
+        <button type="button" class="kbtn kbtn-gold" onclick="triggerSendNow('${escHtml(aid)}')" title="Send Now (⌥M / Alt+M): steer immediately after current step">⚡SendNow</button>
+        <button type="button" class="kbtn" onclick="sendSlashCmd('${escHtml(aid)}', '/model')" title="/model: open interactive model picker">Model</button>
+        <button type="button" class="kbtn" onclick="sendSlashCmd('${escHtml(aid)}', '/usage')" title="/usage: view plan quota and token usage">Usage</button>
+        <button type="button" class="kbtn" onclick="sendWinKey('${escHtml(aid)}', 'stab')" title="Shift+Tab: cycle execution mode">S+Tab</button>
+        <button type="button" class="kbtn" onclick="sendWinKey('${escHtml(aid)}', 'ctrlo')" title="Ctrl+O: expand/collapse tool output">^O</button>
+        <button type="button" class="kbtn" onclick="sendWinKey('${escHtml(aid)}', 'pgup')">PgUp</button>
+        <button type="button" class="kbtn" onclick="sendWinKey('${escHtml(aid)}', 'pgdn')">PgDn</button>
+        <button type="button" class="kbtn kbtn-ok" onclick="sendWinKey('${escHtml(aid)}', 'y')">y</button>
+        <button type="button" class="kbtn kbtn-warn" onclick="sendWinKey('${escHtml(aid)}', 'n')">n</button>
+        <button type="button" class="kbtn" onclick="sendWinKey('${escHtml(aid)}', 'up')">↑</button>
+        <button type="button" class="kbtn" onclick="sendWinKey('${escHtml(aid)}', 'down')">↓</button>
+        <button type="button" class="kbtn" onclick="sendWinKey('${escHtml(aid)}', 'enter')">↵</button>
+        <select class="kbtn" onchange="runMoreKey('${escHtml(aid)}', this)" title="More slash commands & TUI hotkeys">
+          <option value="">More▾</option>
+          <optgroup label="Slash Commands">
+            <option value="cmd:/effort">/effort (Reasoning effort)</option>
+            <option value="cmd:/context">/context (Context usage)</option>
+            <option value="cmd:/compact">/compact (Compact context)</option>
+            <option value="cmd:/diff">/diff (View changes)</option>
+            <option value="cmd:/tasks">/tasks (Background tasks)</option>
+            <option value="cmd:/resume">/resume (Switch session)</option>
+            <option value="cmd:/help">/help</option>
+          </optgroup>
+          <optgroup label="TUI Hotkeys">
+            <option value="tab">Tab</option>
+            <option value="esc2">Esc×2 (Rewind / Transcript)</option>
+            <option value="ctrlr">Ctrl+R (Review artifact)</option>
+            <option value="ctrlk">Ctrl+K (Approve subagent)</option>
+            <option value="altj">Alt+J (Next waiting subagent)</option>
+            <option value="alts">Alt+S (Live Swarm board)</option>
+            <option value="shifta">Shift+A (Approve all artifacts)</option>
+            <option value="ctrll">Ctrl+L (Redraw screen)</option>
+            <option value="ctrlc">Ctrl+C (Interrupt turn)</option>
+            <option value="qmark">? (Shortcuts help)</option>
+          </optgroup>
+        </select>
+        <select class="kbtn" id="collab-${k}" onchange="insertCollab('${escHtml(aid)}', this)" style="max-width:92px">
+          <option value="">@Collab▾</option>
         </select>
       </div>
 
       <div class="chat-dock">
+        <button type="button" class="btn dock-btn ${isHidden ? '' : 'active'}" id="ktog-${k}"
+          onclick="toggleKeyBar('${escHtml(aid)}')" title="Expand / collapse shortcut strip">⌨</button>
         <textarea class="chat-input" id="inp-${k}" rows="1"
-          placeholder="对话输入 (Enter 发送 · ⌥M/Alt+M 立即插队 Send Now · Shift+Enter 换行 · S+Tab 切模式)..."
+          placeholder="Chat (Enter to send · ⌥M Send Now)..."
           onkeydown="onChatKey(event, '${escHtml(aid)}')"></textarea>
-        <div class="send-stack">
-          <select class="kbtn" id="mode-${k}" onchange="changeWinMode('${escHtml(aid)}', this.value)" style="padding:2px 5px">
-            <option value="direct" ${mode==='direct'?'selected':''}>⚡ 直发终端</option>
-            <option value="queue" ${mode==='queue'?'selected':''}>⏳ 空闲队列</option>
-          </select>
-          <div class="send-row">
-            <button type="button" class="btn btn-amber btn-sm" style="padding:4px 7px" title="Send Now (⌥M / Alt+M): 立即插队发送" onclick="triggerSendNow('${escHtml(aid)}')">⚡插队</button>
-            <button type="button" class="btn btn-primary btn-sm" style="padding:4px 10px" onclick="submitWinChat('${escHtml(aid)}', 'enter')">发送 ↵</button>
-          </div>
-        </div>
+        <button type="button" class="btn dock-btn ${mode==='queue' ? 'btn-amber' : ''}" id="mode-${k}"
+          onclick="cycleWinMode('${escHtml(aid)}')"
+          title="${mode==='queue' ? 'Mode: Queue until idle (click to switch to Direct PTY)' : 'Mode: Direct PTY (click to switch to Queue until idle)'}">${mode==='queue' ? '⏳' : '⚡'}</button>
+        <button type="button" class="btn btn-primary dock-btn" style="padding:0 10px" onclick="submitWinChat('${escHtml(aid)}', 'enter')" title="Send (Enter)">↵</button>
       </div>
     </div>
   `;
@@ -1944,7 +1989,7 @@ function ensureWindowDOM(aid) {
       const dir = handle.dataset.dir;
       const startX = e.clientX, startY = e.clientY;
       const origX = w.x, origY = w.y, origW = w.w, origH = w.h;
-      const minW = 330, minH = 240;
+      const minW = 260, minH = 190;
 
       handle.setPointerCapture(e.pointerId);
       document.body.classList.add('dragging-active');
@@ -1986,17 +2031,24 @@ function toggleColorPop(e, k) {
   e.stopPropagation();
   const pop = document.getElementById('cpop-' + k);
   const wasOpen = pop.classList.contains('open');
-  document.querySelectorAll('.color-popover.open').forEach(x => x.classList.remove('open'));
+  document.querySelectorAll('.color-popover.open, .win-menu-pop.open').forEach(x => x.classList.remove('open'));
+  if (!wasOpen) pop.classList.add('open');
+}
+function toggleWinMenu(e, k) {
+  e.stopPropagation();
+  const pop = document.getElementById('wmenu-' + k);
+  const wasOpen = pop.classList.contains('open');
+  document.querySelectorAll('.color-popover.open, .win-menu-pop.open').forEach(x => x.classList.remove('open'));
   if (!wasOpen) pop.classList.add('open');
 }
 document.addEventListener('click', () => {
-  document.querySelectorAll('.color-popover.open').forEach(x => x.classList.remove('open'));
+  document.querySelectorAll('.color-popover.open, .win-menu-pop.open').forEach(x => x.classList.remove('open'));
 });
 
 function refreshCollabDropdown(aid) {
   const sel = document.getElementById('collab-' + domKey(aid));
   if (!sel) return;
-  const opts = ['<option value="">@ 跨Agent协作</option>'].concat(
+  const opts = ['<option value="">@Collab▾</option>'].concat(
     STATE.agents.filter(x => x.agent_id !== aid).map(x => `<option value="${escHtml(x.agent_id)}">${escHtml(x.agent_id)} (${escHtml(x.cmd)})</option>`)
   );
   sel.innerHTML = opts.join('');
@@ -2024,6 +2076,31 @@ function changeWinMode(aid, val) {
   if (STATE.windows[aid]) { STATE.windows[aid].mode = val; saveWindows(); }
 }
 
+function toggleKeyBar(aid) {
+  const w = STATE.windows[aid];
+  if (!w) return;
+  const curHidden = (w.hideKeys !== false);
+  w.hideKeys = !curHidden;
+  const k = domKey(aid);
+  document.getElementById('kbar-' + k)?.classList.toggle('collapsed', !!w.hideKeys);
+  document.getElementById('ktog-' + k)?.classList.toggle('active', !w.hideKeys);
+  saveWindows();
+}
+
+function cycleWinMode(aid) {
+  const w = STATE.windows[aid];
+  if (!w) return;
+  w.mode = (w.mode === 'queue') ? 'direct' : 'queue';
+  const btn = document.getElementById('mode-' + domKey(aid));
+  if (btn) {
+    const isQ = w.mode === 'queue';
+    btn.textContent = isQ ? '⏳' : '⚡';
+    btn.classList.toggle('btn-amber', isQ);
+    btn.title = isQ ? 'Mode: Queue until idle (click to switch to Direct PTY)' : 'Mode: Direct PTY (click to switch to Queue until idle)';
+  }
+  saveWindows();
+}
+
 async function resizeWinPty(aid, val) {
   if (!val) return;
   const w = STATE.windows[aid] || {};
@@ -2037,7 +2114,7 @@ async function resizeWinPty(aid, val) {
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify(payload)
   });
-  if (!res.ok) alert(res.error || '调整画布高度失败');
+  if (!res.ok) alert(res.error || 'Failed to resize PTY canvas');
   setTimeout(() => pullBatchTerminals(true), 250);
 }
 
@@ -2055,7 +2132,7 @@ function toggleTranscript(aid) {
   if (trp) trp.classList.toggle('open', open);
   if (btn) {
     btn.classList.toggle('kbtn-gold', open);
-    btn.textContent = open ? '🖥实时终端' : '📜完整记录';
+    btn.textContent = open ? '🖥' : '📜';
   }
   if (open) loadTranscript(aid);
 }
@@ -2063,22 +2140,22 @@ function toggleTranscript(aid) {
 async function loadTranscript(aid) {
   const k = domKey(aid);
   const info = document.getElementById('trinfo-' + k);
-  if (info) info.textContent = '正在加载完整会话记录...';
+  if (info) info.textContent = 'Loading full conversation transcript...';
   const w = STATE.windows[aid] || {};
   const a = getAgent(aid);
   const pane = w.pane || a?.pane_target || (aid.split('@')[0] + ':0.0');
   try {
     const res = await api(`/api/term/transcript?agent=${encodeURIComponent(aid)}&pane=${encodeURIComponent(pane)}&limit=400`);
     if (!res.ok) {
-      if (info) info.textContent = '加载失败: ' + (res.error || '');
+      if (info) info.textContent = 'Failed to load: ' + (res.error || '');
       return;
     }
     STATE.transcripts[aid] = res.turns || [];
-    const srcLabel = res.source === 'claude_jsonl' ? 'Claude 会话全量日志' : 'tmux 深度历史缓冲区';
-    if (info) info.textContent = `${srcLabel} · 共 ${STATE.transcripts[aid].length} 条记录`;
+    const srcLabel = res.source === 'claude_jsonl' ? 'Claude JSONL Transcript' : 'tmux Deep Scrollback';
+    if (info) info.textContent = `${srcLabel} · ${STATE.transcripts[aid].length} turns`;
     renderTranscriptList(aid, true);
   } catch (e) {
-    if (info) info.textContent = '加载出错';
+    if (info) info.textContent = 'Error loading transcript';
   }
 }
 
@@ -2089,11 +2166,11 @@ function renderTranscriptList(aid, scrollEnd = false) {
   const q = (document.getElementById('trq-' + k)?.value || '').trim().toLowerCase();
   const turns = (STATE.transcripts[aid] || []).filter(t => !q || (t.text || '').toLowerCase().includes(q));
   if (!turns.length) {
-    listEl.innerHTML = `<div style="color:var(--muted);text-align:center;padding:24px">无匹配对话记录</div>`;
+    listEl.innerHTML = `<div style="color:var(--muted);text-align:center;padding:24px">No matching turns</div>`;
     return;
   }
   listEl.innerHTML = turns.map((t, idx) => {
-    const roleLabel = t.role === 'user' ? '🧑 你 (User)' : (t.role === 'assistant' ? '🤖 Agent' : '🖥 终端历史');
+    const roleLabel = t.role === 'user' ? '🧑 User' : (t.role === 'assistant' ? '🤖 Agent' : '🖥 Terminal History');
     const tsText = t.ts ? fmtIsoDate(t.ts) : '';
     return `
       <div class="tr-turn role-${escHtml(t.role)}">
@@ -2101,7 +2178,7 @@ function renderTranscriptList(aid, scrollEnd = false) {
           <strong>${roleLabel}</strong>
           <div style="display:flex;align-items:center;gap:8px">
             <span>${escHtml(tsText)}</span>
-            <button type="button" class="kbtn" onclick="copyTurnText('${escHtml(aid)}', ${idx})">复制</button>
+            <button type="button" class="kbtn" onclick="copyTurnText('${escHtml(aid)}', ${idx})">Copy</button>
           </div>
         </div>
         <div class="tr-text">${escHtml(t.text)}</div>
@@ -2131,7 +2208,7 @@ function insertCollab(aid, sel) {
   const inp = document.getElementById('inp-' + domKey(aid));
   if (!inp) return;
   const prefix = inp.value ? inp.value.trimEnd() + '\n' : '';
-  inp.value = `${prefix}请用 msg send ${target} "..." 与 ${target} 沟通协作：`;
+  inp.value = `${prefix}Please coordinate with ${target} via \`msg send ${target} "..."\`: `;
   inp.focus();
 }
 
@@ -2324,14 +2401,15 @@ async function pullBatchTerminals(forceScroll = false) {
       if (cwdEl && r.cwd) { cwdEl.textContent = r.cwd; cwdEl.title = r.cwd; }
 
       const psel = document.getElementById('panesel-' + k);
+      const prow = document.getElementById('panerow-' + k);
       if (psel && r.panes) {
         if (r.panes.length > 1) {
-          psel.style.display = 'inline-block';
+          if (prow) prow.style.display = 'flex';
           const curP = STATE.windows[aid]?.pane || r.pane_target;
           const htmlOpts = r.panes.map(p => `<option value="${escHtml(p.pane_target)}" ${p.pane_target===curP?'selected':''}>${escHtml(p.pane_target)}</option>`).join('');
           if (psel.dataset.sig !== htmlOpts) { psel.innerHTML = htmlOpts; psel.dataset.sig = htmlOpts; }
-        } else {
-          psel.style.display = 'none';
+        } else if (prow) {
+          prow.style.display = 'none';
         }
       }
 
@@ -2378,7 +2456,7 @@ async function submitWinChat(aid, submitKey = 'enter') {
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({ sender: 'web@workbench', recipient: aid, kind: 'dm', priority: 'normal', body: text })
     });
-    if (!res.ok) { inp.value = text; alert(res.error || '入队失败'); return; }
+    if (!res.ok) { inp.value = text; alert(res.error || 'Failed to queue message'); return; }
     refreshMeta();
   } else {
     const res = await api('/api/term/send', {
@@ -2386,7 +2464,7 @@ async function submitWinChat(aid, submitKey = 'enter') {
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({ agent: aid, pane: pane, text: text, enter: true, submit_key: submitKey })
     });
-    if (!res.ok) { inp.value = text; alert(res.error || '发送失败'); return; }
+    if (!res.ok) { inp.value = text; alert(res.error || 'Failed to send'); return; }
     STATE.pinnedBottom[aid] = true;
     setTimeout(() => pullBatchTerminals(true), 180);
     setTimeout(() => pullBatchTerminals(true), 700);
@@ -2456,33 +2534,83 @@ function isPreviewable(name) {
   return /\.(png|jpe?g|gif|webp|svg|pdf|md|txt|json|log|csv|html?)$/i.test(name);
 }
 
+function getFileTypeMeta(name, isDir) {
+  if (isDir) return { tag: 'DIR', fg: '#38bdf8', bg: 'rgba(56,189,248,0.14)', kind: 'folder' };
+  const ext = (name.includes('.') ? name.split('.').pop() : '').toLowerCase();
+  if (ext === 'pdf') return { tag: 'PDF', fg: '#f87171', bg: 'rgba(239,68,68,0.16)', kind: 'doc' };
+  if (['png','jpg','jpeg','gif','webp','svg','bmp'].includes(ext))
+    return { tag: 'IMG', fg: '#34d399', bg: 'rgba(16,185,129,0.16)', kind: 'img' };
+  if (['ppt','pptx','key'].includes(ext))
+    return { tag: 'PPT', fg: '#fb923c', bg: 'rgba(249,115,22,0.16)', kind: 'slide' };
+  if (['doc','docx','rtf'].includes(ext))
+    return { tag: 'DOC', fg: '#60a5fa', bg: 'rgba(59,130,246,0.16)', kind: 'doc' };
+  if (['xls','xlsx','csv','tsv','parquet'].includes(ext))
+    return { tag: ext === 'csv' ? 'CSV' : 'XLS', fg: '#4ade80', bg: 'rgba(34,197,94,0.16)', kind: 'grid' };
+  if (['zip','tar','gz','tgz','bz2','xz','7z','rar'].includes(ext))
+    return { tag: 'ZIP', fg: '#facc15', bg: 'rgba(234,179,8,0.16)', kind: 'zip' };
+  if (['md','markdown'].includes(ext))
+    return { tag: 'MD', fg: '#c084fc', bg: 'rgba(192,132,252,0.16)', kind: 'doc' };
+  if (['txt','log','tex','bib'].includes(ext))
+    return { tag: ext.toUpperCase().slice(0,3), fg: '#a78bfa', bg: 'rgba(167,139,250,0.14)', kind: 'doc' };
+  if (['py','js','ts','sh','json','yaml','yml','toml','html','css','ipynb','cpp','c','go','rs'].includes(ext))
+    return { tag: ext.toUpperCase().slice(0,4), fg: '#22d3ee', bg: 'rgba(6,182,212,0.16)', kind: 'code' };
+  if (['mp4','mov','webm','mkv','mp3','wav'].includes(ext))
+    return { tag: 'MEDIA', fg: '#f472b6', bg: 'rgba(236,72,153,0.16)', kind: 'media' };
+  if (['pt','pth','ckpt','safetensors','onnx','bin'].includes(ext))
+    return { tag: 'CKPT', fg: '#a855f7', bg: 'rgba(168,85,247,0.16)', kind: 'box' };
+  return { tag: (ext ? ext.toUpperCase().slice(0,4) : 'FILE'), fg: '#94a3b8', bg: 'rgba(148,163,184,0.12)', kind: 'doc' };
+}
+
+function renderFileLogo(name, isDir) {
+  const m = getFileTypeMeta(name, isDir);
+  let svg = '';
+  if (m.kind === 'folder') {
+    svg = `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M10 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8l-2-2z"/></svg>`;
+  } else if (m.kind === 'img') {
+    svg = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>`;
+  } else if (m.kind === 'zip') {
+    svg = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 8v13H3V8"/><path d="M1 3h22v5H1z"/><path d="M10 12h4"/></svg>`;
+  } else if (m.kind === 'code') {
+    svg = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>`;
+  } else if (m.kind === 'slide') {
+    svg = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/></svg>`;
+  } else if (m.kind === 'grid') {
+    svg = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M3 15h18M9 3v18"/></svg>`;
+  } else if (m.kind === 'media') {
+    svg = `<svg viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>`;
+  } else {
+    svg = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>`;
+  }
+  return `<div class="ftype-tile" style="color:${m.fg};background:${m.bg};border-color:${m.fg}40">${svg}<span>${escHtml(m.tag)}</span></div>`;
+}
+
 async function loadRelay(subpath = '', forceRefresh = false) {
   STATE.relayPath = subpath;
   const feed = document.getElementById('relayFeed');
-  feed.innerHTML = `<div style="color:var(--muted);text-align:center;padding:24px;font-size:12px">${forceRefresh ? '正在从远端同步最新列表...' : '正在读取中转区列表...'}</div>`;
+  feed.innerHTML = `<div style="color:var(--muted);text-align:center;padding:24px;font-size:12px">${forceRefresh ? 'Syncing fresh listing from remote...' : 'Loading file relay...'}</div>`;
   try {
     const res = await api(`/api/relay/list?path=${encodeURIComponent(subpath)}${forceRefresh ? '&refresh=1' : ''}`);
     if (!res.ok) {
-      feed.innerHTML = `<div style="color:var(--danger);padding:16px;font-size:12px">读取失败: ${escHtml(res.error || '')}</div>`;
+      feed.innerHTML = `<div style="color:var(--danger);padding:16px;font-size:12px">Failed to load: ${escHtml(res.error || '')}</div>`;
       return;
     }
     if (!res.enabled) {
-      feed.innerHTML = `<div style="color:var(--muted);padding:20px;font-size:12px;text-align:center">当前 Hub 未配置 relay 中转区（可在 config.json 中添加 relay 字段启用 rclone 或本地目录）。</div>`;
+      feed.innerHTML = `<div style="color:var(--muted);padding:20px;font-size:12px;text-align:center">File Relay is not configured on this Hub (add a `relay` block in config.json for a local folder or rclone remote).</div>`;
       return;
     }
-    document.getElementById('relayTitle').textContent = '📁 ' + (res.title || '文件中转区');
+    document.getElementById('relayTitle').textContent = '📁 ' + (res.title || 'File Relay');
     STATE.relayItems = res.items || [];
     renderRelayCrumb();
     renderRelay();
   } catch (e) {
-    feed.innerHTML = `<div style="color:var(--danger);padding:16px;font-size:12px">连接失败</div>`;
+    feed.innerHTML = `<div style="color:var(--danger);padding:16px;font-size:12px">Connection error</div>`;
   }
 }
 
 function renderRelayCrumb() {
   const el = document.getElementById('relayCrumb');
   const parts = STATE.relayPath ? STATE.relayPath.split('/') : [];
-  let html = `<a href="#" onclick="loadRelay('');return false" style="color:var(--acc);text-decoration:none;font-weight:600">根目录</a>`;
+  let html = `<a href="#" onclick="loadRelay('');return false" style="color:var(--acc);text-decoration:none;font-weight:600">Root</a>`;
   let acc = '';
   for (const seg of parts) {
     acc = acc ? `${acc}/${seg}` : seg;
@@ -2492,42 +2620,84 @@ function renderRelayCrumb() {
   el.innerHTML = html;
 }
 
+function changeRelaySort(val) {
+  STATE.relaySort = val;
+  localStorage.setItem('wb_relay_sort', val);
+  renderRelay();
+}
+
+function sortRelayList(arr) {
+  const mode = STATE.relaySort || 'time_desc';
+  const copy = [...arr];
+  const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+  copy.sort((a, b) => {
+    if (mode === 'time_desc') return (b.mod_time || '').localeCompare(a.mod_time || '');
+    if (mode === 'time_asc') return (a.mod_time || '').localeCompare(b.mod_time || '');
+    if (mode === 'name_asc') {
+      if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
+      return collator.compare(a.name, b.name);
+    }
+    if (mode === 'name_desc') {
+      if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
+      return collator.compare(b.name, a.name);
+    }
+    if (mode === 'type_asc') {
+      if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
+      const ta = getFileTypeMeta(a.name, a.is_dir).tag;
+      const tb = getFileTypeMeta(b.name, b.is_dir).tag;
+      if (ta !== tb) return collator.compare(ta, tb);
+      return (b.mod_time || '').localeCompare(a.mod_time || '');
+    }
+    if (mode === 'size_desc') {
+      if (a.is_dir !== b.is_dir) return a.is_dir ? 1 : -1;
+      return (b.size || 0) - (a.size || 0);
+    }
+    return 0;
+  });
+  return copy;
+}
+
 function renderRelay() {
+  const sortSel = document.getElementById('relaySort');
+  if (sortSel && sortSel.value !== STATE.relaySort) sortSel.value = STATE.relaySort;
   const q = (document.getElementById('relaySearch').value || '').trim().toLowerCase();
-  const list = STATE.relayItems.filter(it => !q || it.name.toLowerCase().includes(q));
+  const list = sortRelayList(STATE.relayItems.filter(it => !q || it.name.toLowerCase().includes(q)));
   const feed = document.getElementById('relayFeed');
   if (!list.length) {
-    feed.innerHTML = `<div style="color:var(--muted);text-align:center;padding:24px;font-size:12px">此目录下暂无文件</div>`;
+    feed.innerHTML = `<div style="color:var(--muted);text-align:center;padding:24px;font-size:12px">No files in this directory</div>`;
     return;
   }
   feed.innerHTML = list.map(it => {
     const encPath = encodeURIComponent(it.path);
+    const logo = renderFileLogo(it.name, it.is_dir);
     if (it.is_dir) {
       return `
-        <div class="mcard" style="padding:8px 10px">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+        <div class="mcard" style="padding:8px 10px;display:flex;align-items:center;gap:10px">
+          ${logo}
+          <div style="flex:1;min-width:0">
             <a href="#" onclick="loadRelay('${escHtml(it.path)}');return false"
-               style="color:#93c5fd;text-decoration:none;font-weight:600;word-break:break-all;flex:1">
-              📂 ${escHtml(it.name)}/
+               style="color:#93c5fd;text-decoration:none;font-weight:600;word-break:break-all;display:block">
+              ${escHtml(it.name)}/
             </a>
-            <a class="btn btn-sm" href="/api/relay/download_zip?path=${encPath}" title="打包整个文件夹为 .zip 下载">📦 打包下载</a>
+            <div style="color:var(--muted);font-size:11px;margin-top:2px">Folder · ${fmtIsoDate(it.mod_time)}</div>
           </div>
-          <div style="color:var(--muted);font-size:11px;margin-top:4px">文件夹 · ${fmtIsoDate(it.mod_time)}</div>
+          <a class="btn btn-sm" href="/api/relay/download_zip?path=${encPath}" title="Bundle and download entire folder as .zip">📦 .zip</a>
         </div>
       `;
     }
     const prevBtn = isPreviewable(it.name)
-      ? `<a class="btn btn-sm" href="/api/relay/download?path=${encPath}&inline=1" target="_blank" rel="noopener">👁 预览</a>`
+      ? `<a class="btn btn-sm" href="/api/relay/download?path=${encPath}&inline=1" target="_blank" rel="noopener" title="Preview in browser">👁</a>`
       : '';
     return `
-      <div class="mcard" style="padding:8px 10px">
-        <div style="font-weight:600;word-break:break-all;font-size:12px;margin-bottom:5px">📄 ${escHtml(it.name)}</div>
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
-          <span style="color:var(--muted);font-size:11px">${fmtBytes(it.size)} · ${fmtIsoDate(it.mod_time)}</span>
-          <div style="display:flex;gap:4px">
-            ${prevBtn}
-            <a class="btn btn-primary btn-sm" href="/api/relay/download?path=${encPath}" download>⬇ 下载</a>
-          </div>
+      <div class="mcard" style="padding:8px 10px;display:flex;align-items:center;gap:10px">
+        ${logo}
+        <div style="flex:1;min-width:0">
+          <div style="font-weight:600;word-break:break-all;font-size:12px">${escHtml(it.name)}</div>
+          <div style="color:var(--muted);font-size:11px;margin-top:2px">${fmtBytes(it.size)} · ${fmtIsoDate(it.mod_time)}</div>
+        </div>
+        <div style="display:flex;gap:4px;flex-shrink:0">
+          ${prevBtn}
+          <a class="btn btn-primary btn-sm" href="/api/relay/download?path=${encPath}" download title="Download file">⬇</a>
         </div>
       </div>
     `;
@@ -2542,14 +2712,14 @@ async function uploadRelayFiles(inputEl) {
   const origTitle = titleEl.textContent;
   for (let i = 0; i < files.length; i++) {
     const f = files[i];
-    titleEl.textContent = `⏳ 正在上传 (${i+1}/${files.length}): ${f.name}`;
+    titleEl.textContent = `⏳ Uploading (${i+1}/${files.length}): ${f.name}`;
     try {
       const url = `/api/relay/upload?dir=${encodeURIComponent(STATE.relayPath)}&name=${encodeURIComponent(f.name)}`;
       const r = await fetch(url, { method: 'POST', body: f });
       const res = await r.json();
-      if (!res.ok) alert(`上传 ${f.name} 失败: ${res.error}`);
+      if (!res.ok) alert(`Upload failed for ${f.name}: ${res.error}`);
     } catch (e) {
-      alert(`上传 ${f.name} 出错`);
+      alert(`Upload error for ${f.name}`);
     }
   }
   titleEl.textContent = origTitle;
@@ -2589,7 +2759,7 @@ function renderSidebar() {
           </div>
         </div>
       `;
-    }).join('') : `<div style="color:var(--muted);font-size:11.5px;padding:3px 8px">${allNode.length ? '无匹配会话' : '暂无活跃 tmux 会话'}</div>`;
+    }).join('') : `<div style="color:var(--muted);font-size:11.5px;padding:3px 8px">${allNode.length ? 'No matching sessions' : 'No active tmux sessions'}</div>`;
 
     html += `
       <div class="node-group">
@@ -2601,7 +2771,7 @@ function renderSidebar() {
       </div>
     `;
   }
-  sbBox.innerHTML = html || `<div style="color:var(--muted);padding:12px">等待节点连接...</div>`;
+  sbBox.innerHTML = html || `<div style="color:var(--muted);padding:12px">Waiting for nodes...</div>`;
 
   // Sync New Session node dropdown
   const newNodeSel = document.getElementById('newNode');
@@ -2614,8 +2784,8 @@ function renderSidebar() {
   // Sync quickTarget dropdown
   const qSel = document.getElementById('quickTarget');
   const curVal = qSel.value;
-  qSel.innerHTML = ['<option value="#board">#board (公共公告 · 不敲回车)</option>'].concat(
-    STATE.agents.map(a => `<option value="${escHtml(a.agent_id)}">排队投递 → ${escHtml(a.agent_id)} (${escHtml(STATE_NAMES[a.state]||a.state)})</option>`)
+  qSel.innerHTML = ['<option value="#board">#board (Broadcast · no Enter wakeup)</option>'].concat(
+    STATE.agents.map(a => `<option value="${escHtml(a.agent_id)}">Queue DM → ${escHtml(a.agent_id)} (${escHtml(STATE_NAMES[a.state]||a.state)})</option>`)
   ).join('');
   if (curVal) qSel.value = curVal;
 
@@ -2635,7 +2805,7 @@ function renderTaskbar() {
       <div class="task-chip ${focused ? 'focused' : ''} ${w.minimized ? 'minimized' : ''}"
            style="--chip-color:${col}"
            onclick="${focused ? `toggleMinimize(event,'${escHtml(aid)}')` : `focusWindow('${escHtml(aid)}')`}"
-           title="${w.minimized ? '点击还原窗口' : (focused ? '点击最小化' : '点击置顶激活')}">
+           title="${w.minimized ? 'Restore window' : (focused ? 'Minimize window' : 'Focus window')}">
         <span class="st-dot dot-${escHtml(st)}"></span>
         <span>${escHtml(aid)}</span>
         <span class="x" onclick="closeWindow(event, '${escHtml(aid)}')">×</span>
@@ -2665,7 +2835,7 @@ function renderBoard() {
 
   const box = document.getElementById('boardFeed');
   if (!list.length) {
-    box.innerHTML = `<div style="color:var(--muted);text-align:center;padding:24px;font-size:12px">暂无匹配留言</div>`;
+    box.innerHTML = `<div style="color:var(--muted);text-align:center;padding:24px;font-size:12px">No messages</div>`;
     return;
   }
   box.innerHTML = list.map(m => {
@@ -2691,8 +2861,8 @@ function renderBoard() {
         ${m.defer_reason ? `<div style="color:#fcd34d;font-size:11px;margin-top:5px">⏳ ${escHtml(m.defer_reason)}</div>` : ''}
         ${m.ack_note ? `<div style="color:var(--muted);font-size:11px;margin-top:4px">✓ ${escHtml(m.ack_note)}</div>` : ''}
         <div style="display:flex;justify-content:flex-end;gap:5px;margin-top:6px">
-          ${canCancel ? `<button class="btn btn-sm" style="color:#fca5a5" onclick="boardAction(${m.id},'cancel')">取消投递</button>` : ''}
-          ${canAck ? `<button class="btn btn-sm" onclick="boardAction(${m.id},'ack')">结单</button>` : ''}
+          ${canCancel ? `<button class="btn btn-sm" style="color:#fca5a5" onclick="boardAction(${m.id},'cancel')">Cancel</button>` : ''}
+          ${canAck ? `<button class="btn btn-sm" onclick="boardAction(${m.id},'ack')">Ack</button>` : ''}
         </div>
       </div>
     `;
@@ -2701,7 +2871,7 @@ function renderBoard() {
 
 async function boardAction(id, act) {
   await api(`/api/messages/${id}/${act}`, {
-    method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({note: '工作台人工操作'})
+    method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({note: 'Handled via Web Workbench'})
   });
   refreshMeta();
 }
@@ -2720,7 +2890,7 @@ async function postBoardQuick(e) {
       body: body
     })
   });
-  if (!res.ok) { alert(res.error || '发送失败'); return; }
+  if (!res.ok) { alert(res.error || 'Failed to send'); return; }
   document.getElementById('quickBody').value = '';
   refreshMeta();
 }
@@ -2732,7 +2902,7 @@ function closeNewModal() { document.getElementById('newModal').classList.remove(
 async function createNewSession(e) {
   e.preventDefault();
   const btn = document.getElementById('btnCreateSess');
-  btn.disabled = true; btn.textContent = '正在创建...';
+  btn.disabled = true; btn.textContent = 'Creating...';
   try {
     const payload = {
       node: document.getElementById('newNode').value,
@@ -2743,13 +2913,13 @@ async function createNewSession(e) {
     const res = await api('/api/term/new_session', {
       method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)
     });
-    if (!res.ok) { alert(res.error || '创建失败'); return; }
+    if (!res.ok) { alert(res.error || 'Failed to create session'); return; }
     document.getElementById('newSessName').value = '';
     closeNewModal();
     await refreshMeta();
     openWindow(res.agent_id);
   } finally {
-    btn.disabled = false; btn.textContent = '立即创建并弹出窗口';
+    btn.disabled = false; btn.textContent = 'Create & Open Window';
   }
 }
 

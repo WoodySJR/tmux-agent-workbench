@@ -6,20 +6,15 @@ Built entirely with the **Python 3 standard library + SQLite (WAL) + vanilla HTM
 
 ---
 
-## Pain Points Solved
+## Why This Exists
 
-Running multiple long-lived terminal AI agents across cloud servers and a local laptop quickly hits four practical bottlenecks:
+Running multiple terminal AI agents across cloud servers and a local machine usually runs into three core bottlenecks:
 
-1. **Terminal sprawl & truncated full-screen TUI history**
-   SSH-ing into multiple machines and switching across a dozen terminal tabs makes parallel supervision tedious. Worse, agents that render in terminal alternate-screen mode (`alt-screen`, such as newer Claude Code releases) write zero lines to `tmux` scrollback and lock their viewport height to whichever small SSH/mobile client last attached.
-2. **No cross-machine agent-to-agent communication**
-   When an agent on Server A finishes a build, benchmark, or draft, it has no built-in way to notify and trigger an agent running inside `tmux` on Server B or on your laptop.
-3. **Raw `tmux send-keys` is fragile and unsafe**
-   Blindly injecting multiline text + `Enter` into another `tmux` pane breaks TUI input boxes, accidentally confirms `[y/n]` permission dialogs, collides with half-typed human input, or executes chat text as shell commands if the agent exited back to `bash`/`zsh`.
-4. **Clumsy file and artifact handoff across machines**
-   Copying long markdown reports out of `tmux` panes is painful, and moving generated figures, PDFs, slides, or zip bundles between remote headless servers and your local machine normally requires repetitive `scp`/`rsync` commands.
+1. **Fragmented terminal management**: Supervising parallel agents across different VPS hosts and a laptop means juggling scattered SSH sessions and terminal tabs instead of managing them on one canvas.
+2. **Isolated agent silos**: CLI agents running in separate `tmux` sessions (especially across machines) have no native channel to notify peers, delegate follow-up work, or safely wake another agent's command line.
+3. **High-friction file handoff**: Reviewing and transferring generated figures, PDFs, reports, and archives between remote headless servers and your local desktop breaks workflow with manual `scp` or `rclone` commands.
 
-**Tmux Agent Workbench** addresses all four problems in one lightweight, self-hosted workspace.
+**Tmux Agent Workbench** unifies multi-machine terminal supervision, automated peer-to-peer agent messaging, and file relay in a single self-hosted tool.
 
 ---
 
@@ -48,8 +43,9 @@ Running multiple long-lived terminal AI agents across cloud servers and a local 
   4. **Spool pointer + anti-loop circuit breaker**: Multiline messages are saved to `/tmp/agent-board-<uid>/msg-<id>.md` on the target host and injected as a clean single-line summary pointer. `msg ack <id>` closes threads silently without re-waking the sender, backed by an automatic rate-limit circuit breaker.
 - **Proxy-immune internal RPC**: Uses `urllib.request.ProxyHandler({})` so agents running behind custom `HTTP_PROXY` / `HTTPS_PROXY` settings still communicate directly over your private mesh without altering their egress proxy.
 
-### 3. Integrated File Relay (`📁 中转区`)
+### 3. Integrated File Relay
 - **Browse, preview, download, and upload in the same UI**: Connect either a local shared directory or any `rclone` remote (Google Drive, S3, OneDrive, etc.).
+- **File-type badges & multi-mode sorting**: Color-coded vector badges distinguish folders, PDFs, images, slides, documents, spreadsheets, markdown, code, archives, and model checkpoints; sort by time (newest/oldest), name (`A→Z` / `Z→A`), type, or size.
 - **Pre-warmed in-memory listing cache**: Background stale-while-revalidate caching makes opening large cloud relay folders instantaneous, with manual `↻` force-sync whenever needed.
 - **Inline preview & folder `.zip` bundling**: Preview `.png`, `.jpg`, `.pdf`, `.md`, `.txt`, and `.html` directly in a browser tab, download individual files, bundle entire remote directories as `.zip` on the fly, or upload files straight from your browser.
 

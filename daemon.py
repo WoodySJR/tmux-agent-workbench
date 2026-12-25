@@ -417,7 +417,7 @@ def extract_pane_transcript(meta: dict, limit: int = 300) -> dict:
         "ok": True,
         "source": "tmux_scrollback",
         "total_turns": 1,
-        "turns": [{"role": "terminal", "ts": "", "text": deep_text or "(当前窗口无历史输出)"}],
+        "turns": [{"role": "terminal", "ts": "", "text": deep_text or "(No terminal history available)"}],
     }
 
 
@@ -589,11 +589,11 @@ def write_spool_file(msg: dict) -> str:
     path = os.path.join(SPOOL_DIR, f"msg-{msg['id']}.md")
     ts_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(msg["created_at"]))
     content = (
-        f"# 留言板消息 #{msg['id']}\n"
-        f"- 发件人: {msg['sender']}\n"
-        f"- 收件人: {msg['recipient']}\n"
-        f"- 时间: {ts_str}\n"
-        f"- 回复引用: {msg.get('reply_to') or '无'}\n\n"
+        f"# Board Message #{msg['id']}\n"
+        f"- From: {msg['sender']}\n"
+        f"- To: {msg['recipient']}\n"
+        f"- Time: {ts_str}\n"
+        f"- Reply-To: {msg.get('reply_to') or 'None'}\n\n"
         f"{msg['body'].rstrip()}\n"
     )
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -611,15 +611,15 @@ def build_injection_line(msg: dict, spool_path: str) -> str:
 
     if not is_multiline:
         return (
-            f"[留言板 #{msg_id} 来自 {sender}] 内容：「{single_line}」｜"
-            f"如需回复请执行: msg send {sender} \"回复内容\" --reply-to {msg_id} ；"
-            f"若仅收到/无需回复请执行: msg ack {msg_id}（勿发纯礼貌回复防循环）"
+            f"[Board #{msg_id} from {sender}] Message: \"{single_line}\" | "
+            f"To reply, run: msg send {sender} \"your reply\" --reply-to {msg_id} ; "
+            f"if only acknowledging receipt with no reply needed, run: msg ack {msg_id} (do not send polite-only replies to avoid loops)"
         )
 
-    preview = single_line[:80] + ("…" if len(single_line) > 80 else "")
+    preview = single_line[:80] + ("..." if len(single_line) > 80 else "")
     return (
-        f"[留言板 #{msg_id} 来自 {sender}] 摘要：「{preview}」(共 {len(body)} 字，请执行 msg read {msg_id} 或读取 {spool_path} 查看全文)｜"
-        f"处理后用 msg send {sender} \"...\" --reply-to {msg_id} 回复，或用 msg ack {msg_id} 结单（勿发纯礼貌回复）"
+        f"[Board #{msg_id} from {sender}] Summary: \"{preview}\" ({len(body)} chars; run `msg read {msg_id}` or read {spool_path} for full text) | "
+        f"After handling, reply via `msg send {sender} \"...\" --reply-to {msg_id}`, or close silently via `msg ack {msg_id}` (avoid polite-only replies)"
     )
 
 
@@ -705,7 +705,7 @@ class NodeDaemon:
         sess_name = msg["target_session"]
         info = sessions.get(sess_name)
         if not info:
-            return (False, f"tmux 会话 '{sess_name}' 当前不存在，等待创建")
+            return (False, f"tmux session '{sess_name}' does not exist yet; waiting")
 
         pane_target = info["pane_target"]
         if not info["is_agent"]:
@@ -715,11 +715,11 @@ class NodeDaemon:
                 "4000",
                 "-t",
                 pane_target,
-                f"[留言板] 收到来自 {msg['sender']} 的消息 #{msg['id']}，当前前台为 {info['cmd']}，请执行 msg read {msg['id']}",
+                f"[AgentBoard] New message #{msg['id']} from {msg['sender']} (foreground is {info['cmd']}; run msg read {msg['id']})",
             )
             return (
                 False,
-                f"目标前台进程为 '{info['cmd']}'（非 agy/claude/codex），安全挂起防误执行 Shell 命令",
+                f"Foreground process is '{info['cmd']}' (not an AI agent CLI); held safely to avoid executing chat text as shell commands",
             )
 
         lock = self._get_pane_lock(pane_target)
@@ -727,29 +727,29 @@ class NodeDaemon:
             snap1 = capture_pane(pane_target, 24, ansi=False)
             busy1, confirm1, typing1 = inspect_tui_prompt(snap1)
             if confirm1:
-                return (False, "目标终端正处于确认弹窗，暂停回车注入防误触")
+                return (False, "Target pane has an active confirmation dialog; holding Enter injection")
             if typing1:
-                return (False, "目标输入框已有未提交文字（人类可能正在输入），暂缓注入")
+                return (False, "Target prompt box has unsubmitted text; deferring injection")
 
             is_urgent = msg.get("priority") == "urgent"
             if not is_urgent:
                 if busy1:
-                    return (False, "目标 Agent 正在忙碌生成中，等待空闲后自动投递")
+                    return (False, "Target agent is busy; queued until idle")
                 time.sleep(1.0)
                 snap2 = capture_pane(pane_target, 24, ansi=False)
                 busy2, confirm2, typing2 = inspect_tui_prompt(snap2)
                 if confirm2:
-                    return (False, "目标终端正处于确认弹窗，暂停回车注入")
+                    return (False, "Target pane has an active confirmation dialog; holding injection")
                 if typing2:
-                    return (False, "目标输入框已有未提交文字，暂缓注入")
+                    return (False, "Target prompt box has unsubmitted text; deferring injection")
                 if busy2 or snap1 != snap2:
-                    return (False, "目标终端输出仍在滚动，等待停稳后自动投递")
+                    return (False, "Target terminal output is still streaming; waiting for screen to settle")
 
             spool_path = write_spool_file(msg)
             prompt_line = build_injection_line(msg, spool_path)
             ok, err = send_text_to_pane(pane_target, prompt_line, enter=True)
             if not ok:
-                return (False, f"tmux 注入失败: {err}")
+                return (False, f"tmux injection failed: {err}")
             return (True, "")
 
     def injector_loop(self):
@@ -872,7 +872,7 @@ class NodeDaemon:
                         )
                         pane_target = meta["pane_target"]
                 if not meta:
-                    return {"ok": False, "error": f"窗格 {req_target} 不存在"}
+                    return {"ok": False, "error": f"Pane {req_target} not found"}
 
                 text = capture_pane(pane_target, lines=lines, ansi=ansi)
                 state = "non_agent"
@@ -934,7 +934,7 @@ class NodeDaemon:
                     limit = int(qs.get("limit", ["300"])[0])
                     _, meta = self._resolve_pane(req_target)
                     if not meta:
-                        return self._json(404, {"ok": False, "error": f"窗格 {req_target} 不存在"})
+                        return self._json(404, {"ok": False, "error": f"Pane {req_target} not found"})
                     return self._json(200, extract_pane_transcript(meta, limit=limit))
 
                 return self._json(404, {"ok": False, "error": "not found"})
@@ -965,7 +965,7 @@ class NodeDaemon:
                     submit_tmux_key = ALLOWED_KEYS.get(raw_sub, "Enter")
                     pane_target, meta = self._resolve_pane(req_target)
                     if not meta:
-                        return self._json(404, {"ok": False, "error": f"窗格 {req_target} 不存在"})
+                        return self._json(404, {"ok": False, "error": f"Pane {req_target} not found"})
                     lock = daemon_self._get_pane_lock(pane_target)
                     with lock:
                         ok, err = send_text_to_pane(
@@ -980,10 +980,10 @@ class NodeDaemon:
                     key_name = str(body.get("key", "")).lower()
                     tmux_key = ALLOWED_KEYS.get(key_name)
                     if not tmux_key:
-                        return self._json(400, {"ok": False, "error": f"不支持的按键: {key_name}"})
+                        return self._json(400, {"ok": False, "error": f"Unsupported key: {key_name}"})
                     pane_target, meta = self._resolve_pane(req_target)
                     if not meta:
-                        return self._json(404, {"ok": False, "error": f"窗格 {req_target} 不存在"})
+                        return self._json(404, {"ok": False, "error": f"Pane {req_target} not found"})
                     lock = daemon_self._get_pane_lock(pane_target)
                     with lock:
                         r = run_tmux("send-keys", "-t", pane_target, tmux_key)
@@ -998,7 +998,7 @@ class NodeDaemon:
                     cols = int(body.get("cols", 125))
                     pane_target, meta = self._resolve_pane(req_target)
                     if not meta:
-                        return self._json(404, {"ok": False, "error": f"窗格 {req_target} 不存在"})
+                        return self._json(404, {"ok": False, "error": f"Pane {req_target} not found"})
                     win_target = pane_target.rsplit(".", 1)[0]
                     if mode == "auto":
                         run_tmux("set-window-option", "-t", win_target, "window-size", "latest")
@@ -1016,16 +1016,16 @@ class NodeDaemon:
                     if not SESSION_NAME_RE.match(sess):
                         return self._json(
                             400,
-                            {"ok": False, "error": "会话名需为 1-40 位字母、数字、下划线或连字符"},
+                            {"ok": False, "error": "Session name must be 1-40 alphanumeric, underscore, dot, or hyphen chars"},
                         )
                     cwd = os.path.expanduser(str(body.get("cwd", "~")).strip() or "~")
                     if not os.path.isdir(cwd):
-                        return self._json(400, {"ok": False, "error": f"目录不存在: {cwd}"})
+                        return self._json(400, {"ok": False, "error": f"Directory not found: {cwd}"})
                     agent_type = str(body.get("agent_type", "agy")).strip().lower()
 
                     existing = [p for p in list_all_local_panes() if p["session"] == sess]
                     if existing:
-                        return self._json(409, {"ok": False, "error": f"本机已存在同名会话: {sess}"})
+                        return self._json(409, {"ok": False, "error": f"Session already exists on this node: {sess}"})
 
                     r = run_tmux("new-session", "-d", "-s", sess, "-c", cwd)
                     if r.returncode != 0:
