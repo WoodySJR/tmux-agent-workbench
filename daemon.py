@@ -16,6 +16,8 @@ any HTTP_PROXY / HTTPS_PROXY environment variables.
 """
 from __future__ import annotations
 import glob
+import gzip
+import hashlib
 import hmac
 import ipaddress
 import json
@@ -341,6 +343,28 @@ def list_all_local_panes() -> list[dict]:
             }
         )
     return out
+
+
+_PANE_LIST_LOCK = threading.Lock()
+_PANE_LIST_CACHE: tuple[float, list[dict]] = (0.0, [])
+
+
+def get_cached_local_panes(max_age: float = 1.5) -> list[dict]:
+    global _PANE_LIST_CACHE
+    now = time.time()
+    with _PANE_LIST_LOCK:
+        if (now - _PANE_LIST_CACHE[0]) <= max_age and _PANE_LIST_CACHE[1]:
+            return _PANE_LIST_CACHE[1]
+    fresh = list_all_local_panes()
+    with _PANE_LIST_LOCK:
+        _PANE_LIST_CACHE = (time.time(), fresh)
+    return fresh
+
+
+def invalidate_pane_cache():
+    global _PANE_LIST_CACHE
+    with _PANE_LIST_LOCK:
+        _PANE_LIST_CACHE = (0.0, [])
 
 
 def scan_local_sessions(rpc_url: str = "") -> dict[str, dict]:
@@ -678,7 +702,7 @@ class NodeDaemon:
                 self.push_heartbeat_once()
             except Exception as e:
                 print(f"[daemon:{self.node}] heartbeat error: {e}", file=sys.stderr, flush=True)
-            time.sleep(4.0)
+            time.sleep(2.2)
 
     def poll_loop(self):
         version = 0
@@ -813,6 +837,8 @@ class NodeDaemon:
         daemon_self = self
 
         class RPCHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
             def log_message(self, fmt, *args):
                 pass
 
@@ -832,8 +858,13 @@ class NodeDaemon:
 
             def _json(self, code: int, obj: dict):
                 raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+                use_gzip = len(raw) > 1024 and "gzip" in self.headers.get("Accept-Encoding", "")
+                if use_gzip:
+                    raw = gzip.compress(raw, compresslevel=5)
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
+                if use_gzip:
+                    self.send_header("Content-Encoding", "gzip")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
@@ -856,7 +887,7 @@ class NodeDaemon:
                     return (best["pane_target"], best)
                 return ("", None)
 
-            def _capture_single_pane(self, req_target: str, lines: int, ansi: bool, all_p: list[dict]) -> dict:
+            def _capture_single_pane(self, req_target: str, lines: int, ansi: bool, all_p: list[dict], prev_hash: str = "") -> dict:
                 pane_target = ""
                 meta = None
                 for p in all_p:
@@ -875,6 +906,8 @@ class NodeDaemon:
                     return {"ok": False, "error": f"Pane {req_target} not found"}
 
                 text = capture_pane(pane_target, lines=lines, ansi=ansi)
+                h = hashlib.sha1(text.encode("utf-8", "ignore")).hexdigest()[:16]
+                unchanged = bool(prev_hash and prev_hash == h)
                 state = "non_agent"
                 if meta["is_agent"]:
                     busy, confirm, typing = inspect_tui_prompt(text)
@@ -911,7 +944,9 @@ class NodeDaemon:
                     "pane_height": meta.get("pane_height", 0),
                     "pane_width": meta.get("pane_width", 0),
                     "panes": all_in_sess,
-                    "content": text,
+                    "hash": h,
+                    "unchanged": unchanged,
+                    "content": "" if unchanged else text,
                     "ts": time.time(),
                 }
 
@@ -925,8 +960,9 @@ class NodeDaemon:
                     req_target = qs.get("target", [""])[0]
                     lines = int(qs.get("lines", ["250"])[0])
                     ansi = qs.get("ansi", ["1"])[0] != "0"
-                    all_p = list_all_local_panes()
-                    res = self._capture_single_pane(req_target, lines, ansi, all_p)
+                    prev_hash = qs.get("prev_hash", [""])[0]
+                    all_p = get_cached_local_panes(1.5)
+                    res = self._capture_single_pane(req_target, lines, ansi, all_p, prev_hash=prev_hash)
                     return self._json(200 if res.get("ok") else 404, res)
 
                 if parsed.path == "/rpc/transcript":
@@ -947,14 +983,15 @@ class NodeDaemon:
 
                 if parsed.path == "/rpc/batch_capture":
                     items = body.get("items", [])
-                    all_p = list_all_local_panes()
+                    all_p = get_cached_local_panes(1.5)
                     results = {}
                     for it in items[:24]:
                         key = str(it.get("key", ""))
                         req_target = str(it.get("target", ""))
                         lines = int(it.get("lines", 300))
                         ansi = bool(it.get("ansi", True))
-                        results[key] = self._capture_single_pane(req_target, lines, ansi, all_p)
+                        prev_hash = str(it.get("prev_hash", ""))
+                        results[key] = self._capture_single_pane(req_target, lines, ansi, all_p, prev_hash=prev_hash)
                     return self._json(200, {"ok": True, "results": results})
 
                 if parsed.path == "/rpc/send":
@@ -1021,6 +1058,7 @@ class NodeDaemon:
                         r = run_tmux("resize-window", "-t", win_target, "-x", str(cols), "-y", str(rows))
                         if r.returncode != 0:
                             return self._json(500, {"ok": False, "error": r.stderr.strip()})
+                    invalidate_pane_cache()
                     return self._json(200, {"ok": True, "pane_target": pane_target, "rows": rows, "cols": cols, "mode": mode})
 
                 if parsed.path == "/rpc/kill_session":
@@ -1033,6 +1071,7 @@ class NodeDaemon:
                     r = run_tmux("kill-session", "-t", sess)
                     if r.returncode != 0:
                         return self._json(500, {"ok": False, "error": r.stderr.strip() or "kill-session failed"})
+                    invalidate_pane_cache()
                     try:
                         daemon_self.push_heartbeat_once()
                     except Exception:
@@ -1071,6 +1110,7 @@ class NodeDaemon:
                         send_text_to_pane(f"{sess}:0.0", launch_cmd, enter=True)
                         time.sleep(0.6)
 
+                    invalidate_pane_cache()
                     try:
                         daemon_self.push_heartbeat_once()
                     except Exception:

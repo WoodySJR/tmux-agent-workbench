@@ -15,6 +15,7 @@ from __future__ import annotations
 import concurrent.futures
 import gzip
 import hmac
+import http.client
 import ipaddress
 import json
 import mimetypes
@@ -583,25 +584,70 @@ class BoardStore:
         return [dict(r) for r in rows]
 
 
+_RPC_POOL_LOCK = threading.Lock()
+_RPC_CONNS: dict[str, list[http.client.HTTPConnection]] = {}
+
+
 def call_node_rpc(rpc_base: str, token: str, method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
-    url = rpc_base.rstrip("/") + path
-    headers = {"Authorization": f"Bearer {token}"}
+    parsed = urlparse(rpc_base.rstrip("/"))
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 8791
+    netloc = f"{host}:{port}"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept-Encoding": "gzip",
+        "Connection": "keep-alive",
+    }
     data = None
     if body is not None:
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json; charset=utf-8"
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with DIRECT_OPENER.open(req, timeout=10.0) as resp:
-            return (resp.status, json.loads(resp.read().decode("utf-8")))
-    except urllib.error.HTTPError as e:
-        raw = e.read().decode("utf-8", errors="replace")
+        headers["Content-Length"] = str(len(data))
+
+    last_err: Exception | None = None
+    for attempt in range(2):
+        conn = None
+        reused = False
+        if attempt == 0:
+            with _RPC_POOL_LOCK:
+                pool = _RPC_CONNS.get(netloc)
+                if pool:
+                    conn = pool.pop()
+                    reused = True
+        if conn is None:
+            conn = http.client.HTTPConnection(host, port, timeout=10.0)
         try:
-            return (e.code, json.loads(raw))
-        except Exception:
-            return (e.code, {"ok": False, "error": raw})
-    except Exception as e:
-        return (502, {"ok": False, "error": f"Failed to reach node daemon ({rpc_base}): {e}"})
+            conn.request(method, path, body=data, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            status = resp.status
+            enc = (resp.getheader("Content-Encoding") or "").lower()
+            will_close = resp.will_close
+            if not will_close:
+                with _RPC_POOL_LOCK:
+                    pool = _RPC_CONNS.setdefault(netloc, [])
+                    if len(pool) < 6:
+                        pool.append(conn)
+                    else:
+                        conn.close()
+            else:
+                conn.close()
+            if enc == "gzip":
+                raw = gzip.decompress(raw)
+            text = raw.decode("utf-8", errors="replace")
+            try:
+                return (status, json.loads(text))
+            except Exception:
+                return (status, {"ok": False, "error": text})
+        except Exception as e:
+            last_err = e
+            try:
+                conn.close()
+            except Exception:
+                pass
+            if not reused:
+                break
+    return (502, {"ok": False, "error": f"Failed to reach node daemon ({rpc_base}): {last_err}"})
 
 
 def sanitize_rel_path(rel: str) -> str:
@@ -1424,9 +1470,12 @@ WEB_HTML = r"""<!doctype html>
       <div style="display:flex;gap:5px;align-items:center;flex-shrink:0">
         <button class="btn btn-sm" onclick="tileWindows()" title="Auto-tile all open windows in a grid">⊞ Tile</button>
         <button class="btn btn-sm" onclick="cascadeWindows()" title="Cascade open windows">❐ Cascade</button>
-        <select id="pollIntervalSel" class="btn btn-sm" onchange="restartTermPoll()" title="Live terminal refresh interval">
-          <option value="1000">Live 1s</option>
-          <option value="2000">Poll 2s</option>
+        <select id="pollIntervalSel" class="btn btn-sm" onchange="restartTermPoll(true)" title="Live terminal refresh rate">
+          <option value="200">⚡ Ultra 0.2s</option>
+          <option value="400" selected>🚀 Fast 0.4s</option>
+          <option value="700">Smooth 0.7s</option>
+          <option value="1000">Normal 1s</option>
+          <option value="2000">Eco 2s</option>
           <option value="0">Paused</option>
         </select>
         <a class="btn btn-sm" href="/m" style="text-decoration:none" title="Switch to mobile touch UI">📱 Mobile</a>
@@ -1670,9 +1719,11 @@ const STATE = {
   transcripts: {},
   transcriptOpen: {},
   lastContent: {},
+  lastHash: {},
   pinnedBottom: {},
   termTimer: null,
   pollBusy: false,
+  lastBgPollAt: 0,
 };
 
 function saveWindows() {
@@ -1784,6 +1835,7 @@ function closeWindow(e, aid) {
   delete _lastPtyFit[aid];
   delete STATE.windows[aid];
   delete STATE.lastContent[aid];
+  delete STATE.lastHash[aid];
   const el = document.getElementById('win-' + domKey(aid));
   if (el) {
     if (el._ptyResizeObserver) { try { el._ptyResizeObserver.disconnect(); } catch (err) {} }
@@ -2285,10 +2337,10 @@ function scrollWinBottom(aid, force = false) {
 }
 
 function changeWinPane(aid, val) {
-  if (STATE.windows[aid]) { STATE.windows[aid].pane = val; saveWindows(); pullBatchTerminals(true); }
+  if (STATE.windows[aid]) { STATE.windows[aid].pane = val; delete STATE.lastHash[aid]; saveWindows(); pullBatchTerminals(true); }
 }
 function changeWinLines(aid, val) {
-  if (STATE.windows[aid]) { STATE.windows[aid].lines = Number(val); saveWindows(); pullBatchTerminals(true); }
+  if (STATE.windows[aid]) { STATE.windows[aid].lines = Number(val); delete STATE.lastHash[aid]; saveWindows(); pullBatchTerminals(true); }
 }
 function changeWinMode(aid, val) {
   if (STATE.windows[aid]) { STATE.windows[aid].mode = val; saveWindows(); }
@@ -2645,6 +2697,8 @@ function isSelectingInside(el) {
 }
 
 async function pullBatchTerminals(forceScroll = false) {
+  if (!forceScroll && document.hidden && (Date.now() - STATE.lastBgPollAt < 2500)) return;
+  if (document.hidden) STATE.lastBgPollAt = Date.now();
   if (STATE.pollBusy && !forceScroll) return;
   const visibleIds = Object.keys(STATE.windows).filter(aid => !STATE.windows[aid].minimized);
   if (!visibleIds.length) return;
@@ -2656,7 +2710,8 @@ async function pullBatchTerminals(forceScroll = false) {
       agent: aid,
       pane: w.pane || a?.pane_target || (aid.split('@')[0] + ':0.0'),
       lines: w.lines || 300,
-      ansi: true
+      ansi: true,
+      prev_hash: STATE.lastHash[aid] || ''
     };
   });
 
@@ -2699,6 +2754,12 @@ async function pullBatchTerminals(forceScroll = false) {
 
       if (!forceScroll && isSelectingInside(scr)) continue;
 
+      if (r.unchanged) {
+        if (forceScroll) scrollWinBottom(aid, true);
+        continue;
+      }
+
+      if (r.hash) STATE.lastHash[aid] = r.hash;
       if (STATE.lastContent[aid] !== r.content) {
         STATE.lastContent[aid] = r.content;
         const wasPinned = STATE.pinnedBottom[aid] || forceScroll;
@@ -2714,9 +2775,11 @@ async function pullBatchTerminals(forceScroll = false) {
   }
 }
 
-function restartTermPoll() {
+function restartTermPoll(savePref = false) {
   if (STATE.termTimer) clearInterval(STATE.termTimer);
-  const ms = Number(document.getElementById('pollIntervalSel').value);
+  const sel = document.getElementById('pollIntervalSel');
+  const ms = Number(sel.value);
+  if (savePref) localStorage.setItem('wb_poll_ms', String(ms));
   if (ms > 0) STATE.termTimer = setInterval(() => pullBatchTerminals(false), ms);
 }
 
@@ -3324,12 +3387,20 @@ function boot() {
   updateCanvasHint();
   renderTaskbar();
 
+  const savedPoll = localStorage.getItem('wb_poll_ms');
+  const pollSel = document.getElementById('pollIntervalSel');
+  if (savedPoll !== null && [...pollSel.options].some(o => o.value === savedPoll)) {
+    pollSel.value = savedPoll;
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) { pullBatchTerminals(false); refreshMeta(); }
+  });
   refreshMeta().then(() => {
     Object.keys(STATE.windows).forEach(refreshCollabDropdown);
     pullBatchTerminals(true);
   });
-  setInterval(refreshMeta, 3500);
-  restartTermPoll();
+  setInterval(() => { if (!document.hidden) refreshMeta(); }, 1800);
+  restartTermPoll(false);
 }
 
 boot();
@@ -3708,8 +3779,18 @@ MOBILE_HTML = r"""<!doctype html>
       </div>
     </div>
     <div class="f-row">
+      <label>Live Terminal Refresh Rate</label>
+      <select id="mPollSel" onchange="changeMobilePoll(this.value)">
+        <option value="250">⚡ Ultra 0.25s (4Hz)</option>
+        <option value="450">🚀 Fast 0.45s (Recommended)</option>
+        <option value="1000">Normal 1.0s</option>
+        <option value="2500">Eco 2.5s</option>
+        <option value="0">Paused</option>
+      </select>
+    </div>
+    <div class="f-row">
       <label>tmux Scrollback Capture Lines</label>
-      <select id="optLines" onchange="STATE.lines=Number(this.value);pullTerm(true);document.getElementById('optsSheet').classList.remove('open')">
+      <select id="optLines" onchange="STATE.lines=Number(this.value);STATE.lastHash='';pullTerm(true);document.getElementById('optsSheet').classList.remove('open')">
         <option value="300">300 lines</option>
         <option value="800">800 lines</option>
         <option value="2000">2000 lines</option>
@@ -3813,6 +3894,10 @@ const STATE = {
   lines: 300,
   pinned: true,
   lastContent: '',
+  lastHash: '',
+  pollMs: Number(localStorage.getItem('m_poll_ms') || '450'),
+  pollTimer: null,
+  pollBusy: false,
   trOpen: false,
   trTurns: [],
   relayPath: '',
@@ -3836,6 +3921,7 @@ function selectAgent(aid) {
   STATE.curAgent = aid;
   localStorage.setItem('m_cur_agent', aid);
   STATE.lastContent = '';
+  STATE.lastHash = '';
   STATE.pinned = true;
   if (STATE.trOpen) loadMobileTranscript();
   applyTheme();
@@ -3928,11 +4014,14 @@ function scrollTermBottom(force = false) {
 }
 
 async function pullTerm(forceScroll = false) {
+  if (!forceScroll && document.hidden) return;
+  if (STATE.pollBusy && !forceScroll) return;
   if (STATE.tab !== 'term' || STATE.trOpen || !STATE.curAgent) return;
   const a = getAgent(STATE.curAgent);
   const pane = a?.pane_target || (STATE.curAgent.split('@')[0] + ':0.0');
+  STATE.pollBusy = true;
   try {
-    const res = await api(`/api/term/capture?agent=${encodeURIComponent(STATE.curAgent)}&pane=${encodeURIComponent(pane)}&lines=${STATE.lines}&ansi=1`);
+    const res = await api(`/api/term/capture?agent=${encodeURIComponent(STATE.curAgent)}&pane=${encodeURIComponent(pane)}&lines=${STATE.lines}&ansi=1&prev_hash=${encodeURIComponent(STATE.lastHash || '')}`);
     if (!res.ok) return;
     const stEl = document.getElementById('curState');
     stEl.textContent = `${res.cmd} · ${STATE_NAMES[res.state] || res.state}`;
@@ -3941,6 +4030,11 @@ async function pullTerm(forceScroll = false) {
     const sel = window.getSelection();
     if (!forceScroll && sel && !sel.isCollapsed) return;
 
+    if (res.unchanged) {
+      if (forceScroll) scrollTermBottom(true);
+      return;
+    }
+    if (res.hash) STATE.lastHash = res.hash;
     if (STATE.lastContent !== res.content) {
       STATE.lastContent = res.content;
       const wasPinned = STATE.pinned || forceScroll;
@@ -3949,7 +4043,10 @@ async function pullTerm(forceScroll = false) {
     } else if (forceScroll) {
       scrollTermBottom(true);
     }
-  } catch (e) {}
+  } catch (e) {
+  } finally {
+    STATE.pollBusy = false;
+  }
 }
 
 function autoGrow(el) {
@@ -4332,11 +4429,25 @@ async function refreshMeta() {
   }
 }
 
+function restartMobilePoll() {
+  if (STATE.pollTimer) clearInterval(STATE.pollTimer);
+  if (STATE.pollMs > 0) STATE.pollTimer = setInterval(() => pullTerm(false), STATE.pollMs);
+}
+function changeMobilePoll(val) {
+  STATE.pollMs = Number(val);
+  localStorage.setItem('m_poll_ms', String(STATE.pollMs));
+  restartMobilePoll();
+  document.getElementById('optsSheet').classList.remove('open');
+}
+
 document.getElementById('mKeybar').classList.toggle('collapsed', STATE.hideKeys);
+const mPollEl = document.getElementById('mPollSel');
+if (mPollEl && [...mPollEl.options].some(o => Number(o.value) === STATE.pollMs)) mPollEl.value = String(STATE.pollMs);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { pullTerm(false); refreshMeta(); } });
 applyTheme();
 refreshMeta();
-setInterval(refreshMeta, 3500);
-setInterval(() => pullTerm(false), 1200);
+setInterval(() => { if (!document.hidden) refreshMeta(); }, 1800);
+restartMobilePoll();
 </script>
 </body>
 </html>
@@ -4514,12 +4625,13 @@ def make_handler(store: BoardStore, relay: RelayManager, expected_token: str, tr
                     pane = qs.get("pane", [""])[0] or sess
                     lines = int(qs.get("lines", ["300"])[0])
                     ansi = qs.get("ansi", ["1"])[0]
+                    prev_hash = qs.get("prev_hash", [""])[0]
                     rpc_base = store.get_node_rpc(node)
                     code, resp = call_node_rpc(
                         rpc_base,
                         expected_token,
                         "GET",
-                        f"/rpc/capture?target={urllib.parse.quote(pane)}&lines={lines}&ansi={urllib.parse.quote(ansi)}",
+                        f"/rpc/capture?target={urllib.parse.quote(pane)}&lines={lines}&ansi={urllib.parse.quote(ansi)}&prev_hash={urllib.parse.quote(prev_hash)}",
                     )
                     return self._send_json(code, resp, set_cookie)
 
@@ -4608,6 +4720,7 @@ def make_handler(store: BoardStore, relay: RelayManager, expected_token: str, tr
                                 "target": str(it.get("pane", "")) or sess,
                                 "lines": int(it.get("lines", 300)),
                                 "ansi": bool(it.get("ansi", True)),
+                                "prev_hash": str(it.get("prev_hash", "")),
                             }
                         )
 
