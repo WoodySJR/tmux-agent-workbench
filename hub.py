@@ -841,11 +841,39 @@ class RelayManager:
         if self.backend == "rclone":
             target = self._rclone_target(sub)
             proc = subprocess.Popen(
-                [self.rclone_bin, "cat", target],
+                [
+                    self.rclone_bin,
+                    "cat",
+                    target,
+                    "--contimeout",
+                    "15s",
+                    "--timeout",
+                    "60s",
+                    "--retries",
+                    "2",
+                ],
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
             )
-            return (filename, mime, proc.stdout, lambda: proc.wait(timeout=3))
+
+            def _cleanup_proc():
+                try:
+                    if proc.stdout:
+                        proc.stdout.close()
+                except Exception:
+                    pass
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=1.5)
+                    except Exception:
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=1.0)
+                        except Exception:
+                            pass
+
+            return (filename, mime, proc.stdout, _cleanup_proc)
         else:
             full = self._local_target(sub)
             if not os.path.isfile(full):
